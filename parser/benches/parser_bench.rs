@@ -1,6 +1,7 @@
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use org_parser::{Context, parse};
 use std::fs;
+use std::hint::black_box;
 use std::path::Path;
 
 // 様々なサイズのorgファイルを生成する関数

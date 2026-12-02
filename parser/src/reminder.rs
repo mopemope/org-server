@@ -1,12 +1,12 @@
 use crate::parser::{Scheduling, Section};
-use chrono::prelude::*;
+use jiff::{ZonedDateTime, civil::DateTime};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Eq)]
 pub struct Reminder {
     pub title: String,
-    pub datetime: NaiveDateTime,
+    pub datetime: DateTime,
     pub scheduling: Scheduling,
     pub filename: Option<String>,
 }
@@ -31,7 +31,7 @@ impl Reminder {
     /// リマインダーが期限切れかどうかを判定する
     /// SCHEDULEDまたはDEADLINEの期限が現在時刻を過ぎている場合にtrueを返す
     pub fn is_expired(&self) -> bool {
-        let now = Local::now().naive_local();
+        let now = ZonedDateTime::now().datetime();
 
         match &self.scheduling {
             Scheduling::Scheduled(_, _, datetime_str) => {
@@ -52,37 +52,15 @@ impl Reminder {
     }
 }
 
-/// スケジューリング文字列をNaiveDateTimeにパースする
-pub fn parse_scheduling_datetime(datetime_str: &str) -> Option<NaiveDateTime> {
-    let clean_datetime =
-        datetime_str.trim_matches(|c| c == '<' || c == '>' || c == '[' || c == ']');
-    let parts: Vec<&str> = clean_datetime.split_whitespace().collect();
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    let date_part = parts[0];
-    let time_part = parts
-        .iter()
-        .find(|&p| p.contains(':'))
-        .map(|p| if p.len() >= 5 { &p[0..5] } else { *p })
-        .unwrap_or("09:00");
-
-    let std_datetime = format!("{} {}", date_part, time_part);
-
-    // まず時刻付きの形式を試す
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&std_datetime, "%Y-%m-%d %H:%M") {
-        return Some(dt);
-    }
-
-    // 時刻なしの場合はデフォルト時刻（09:00）を追加
-    let datetime_with_time = format!("{std_datetime} 09:00");
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&datetime_with_time, "%Y-%m-%d %H:%M") {
-        return Some(dt);
-    }
-
-    None
+/// スケジューリング文字列をDateTimeにパースする
+pub fn parse_scheduling_datetime(datetime_str: &str) -> Option<DateTime> {
+    let mut parts = datetime_str
+        .trim_matches(['<', '>', '[', ']'])
+        .split_whitespace();
+    let date = parts.next()?;
+    let time = parts.find(|token| token.contains(':')).unwrap_or("09:00");
+    let start = time.split('-').next()?;
+    DateTime::strptime("%F %H:%M", format!("{date} {start}")).ok()
 }
 
 /// デフォルトのリマインダー間隔（分）
@@ -123,7 +101,7 @@ pub fn get_reminders_with_config(sec: &Section, config: &ReminderConfig) -> Vec<
 }
 
 fn create_reminder_with_config(
-    dt: NaiveDateTime,
+    dt: DateTime,
     sch: &Scheduling,
     config: &ReminderConfig,
 ) -> Vec<Reminder> {
@@ -159,7 +137,11 @@ fn create_reminder_with_config(
             }
         };
 
-        let reminder_datetime = dt - Duration::from_secs(60 * u64::from(interval_minutes));
+        let Ok(reminder_datetime) =
+            dt.checked_sub(Duration::from_secs(60 * u64::from(interval_minutes)))
+        else {
+            continue;
+        };
         let rem = Reminder {
             title,
             datetime: reminder_datetime,
@@ -175,55 +157,9 @@ pub fn convert_reminder_with_config(
     sch: &Scheduling,
     config: &ReminderConfig,
 ) -> Option<Vec<Reminder>> {
-    let now = Local::now().naive_local();
-    match sch {
-        Scheduling::Scheduled(_, _title, datetime) => {
-            parse_datetime_and_create_reminder(datetime, sch, config, now)
-        }
-        Scheduling::Deadline(_, _title, datetime) => {
-            parse_datetime_and_create_reminder(datetime, sch, config, now)
-        }
-    }
-}
-
-fn parse_datetime_and_create_reminder(
-    datetime: &str,
-    sch: &Scheduling,
-    config: &ReminderConfig,
-    now: NaiveDateTime,
-) -> Option<Vec<Reminder>> {
-    let clean_datetime = datetime.trim_matches(|c| c == '<' || c == '>' || c == '[' || c == ']');
-    let parts: Vec<&str> = clean_datetime.split_whitespace().collect();
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    let date_part = parts[0];
-    let time_part = parts
-        .iter()
-        .find(|&p| p.contains(':'))
-        .map(|p| if p.len() >= 5 { &p[0..5] } else { *p })
-        .unwrap_or("09:00");
-
-    let std_datetime = format!("{} {}", date_part, time_part);
-
-    // まず時刻付きの形式を試す
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&std_datetime, "%Y-%m-%d %H:%M")
-        && dt > now
-    {
-        return Some(create_reminder_with_config(dt, sch, config));
-    }
-
-    // 時刻なしの場合はデフォルト時刻（09:00）を追加
-    let datetime_with_time = format!("{std_datetime} 09:00");
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&datetime_with_time, "%Y-%m-%d %H:%M")
-        && dt > now
-    {
-        return Some(create_reminder_with_config(dt, sch, config));
-    }
-
-    None
+    let (Scheduling::Scheduled(_, _, stamp) | Scheduling::Deadline(_, _, stamp)) = sch;
+    let dt = parse_scheduling_datetime(stamp)?;
+    (dt > ZonedDateTime::now().datetime()).then(|| create_reminder_with_config(dt, sch, config))
 }
 
 // 後方互換性のための関数（テスト用）
@@ -280,7 +216,7 @@ mod tests {
         for (input, expected) in cases {
             let dt = parse_scheduling_datetime(input)
                 .unwrap_or_else(|| panic!("Failed to parse: {}", input));
-            let expected_dt = NaiveDateTime::parse_from_str(expected, "%Y-%m-%d %H:%M:%S").unwrap();
+            let expected_dt = DateTime::strptime("%F %T", expected).unwrap();
             assert_eq!(dt, expected_dt, "Failed for input: {}", input);
         }
     }
@@ -317,7 +253,7 @@ mod tests {
         // 過去のSCHEDULED（期限切れ）
         let past_scheduled = Reminder {
             title: "過去のイベント".to_string(),
-            datetime: Local::now().naive_local() - Duration::from_secs(3600), // 1時間前
+            datetime: ZonedDateTime::now().datetime() - Duration::from_secs(3600), // 1時間前
             scheduling: Scheduling::Scheduled(
                 Pos::new(0, 0),
                 "過去のイベント".to_string(),
@@ -330,7 +266,7 @@ mod tests {
         // 未来のSCHEDULED（期限内）
         let future_scheduled = Reminder {
             title: "未来のイベント".to_string(),
-            datetime: Local::now().naive_local() + Duration::from_secs(3600), // 1時間後
+            datetime: ZonedDateTime::now().datetime() + Duration::from_secs(3600), // 1時間後
             scheduling: Scheduling::Scheduled(
                 Pos::new(0, 0),
                 "未来のイベント".to_string(),
@@ -348,7 +284,7 @@ mod tests {
         // 過去のDEADLINE（期限切れ）
         let past_deadline = Reminder {
             title: "過去の締切".to_string(),
-            datetime: Local::now().naive_local() - Duration::from_secs(3600), // 1時間前
+            datetime: ZonedDateTime::now().datetime() - Duration::from_secs(3600), // 1時間前
             scheduling: Scheduling::Deadline(
                 Pos::new(0, 0),
                 "過去の締切".to_string(),
@@ -361,7 +297,7 @@ mod tests {
         // 未来のDEADLINE（期限内）
         let future_deadline = Reminder {
             title: "未来の締切".to_string(),
-            datetime: Local::now().naive_local() + Duration::from_secs(3600), // 1時間後
+            datetime: ZonedDateTime::now().datetime() + Duration::from_secs(3600), // 1時間後
             scheduling: Scheduling::Deadline(
                 Pos::new(0, 0),
                 "未来の締切".to_string(),
@@ -379,7 +315,7 @@ mod tests {
         // 日付のみ（時刻なし）の過去のSCHEDULED
         let past_date_only = Reminder {
             title: "過去の日付のみ".to_string(),
-            datetime: Local::now().naive_local() - Duration::from_secs(86400), // 1日前
+            datetime: ZonedDateTime::now().datetime() - Duration::from_secs(86400), // 1日前
             scheduling: Scheduling::Scheduled(
                 Pos::new(0, 0),
                 "過去の日付のみ".to_string(),
@@ -392,7 +328,7 @@ mod tests {
         // 日付のみ（時刻なし）の未来のDEADLINE
         let future_date_only = Reminder {
             title: "未来の日付のみ".to_string(),
-            datetime: Local::now().naive_local() + Duration::from_secs(86400), // 1日後
+            datetime: ZonedDateTime::now().datetime() + Duration::from_secs(86400), // 1日後
             scheduling: Scheduling::Deadline(
                 Pos::new(0, 0),
                 "未来の日付のみ".to_string(),

@@ -110,7 +110,10 @@ impl FileResolver {
             debug!("Checking path {}: {}", i + 1, full_path.display());
 
             // ファイルの存在確認
-            if tokio::fs::metadata(&full_path).await.is_ok() {
+            if tokio::fs::metadata(&full_path)
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
                 // セキュリティチェック: ベースパス外へのアクセス防止
                 let canonical_base = tokio::fs::canonicalize(base_path).await.map_err(|e| {
                     warn!(
@@ -140,7 +143,7 @@ impl FileResolver {
                 }
 
                 debug!("File found: {}", full_path.display());
-                return Ok(full_path);
+                return Ok(canonical_full);
             }
         }
 
@@ -168,6 +171,8 @@ mod tests {
             server_host: "127.0.0.1".to_string(),
             mcp_host: "127.0.0.1".to_string(),
             mcp_port: 3001,
+            mcp_allowed_hosts: vec![],
+            mcp_allowed_origins: vec![],
         }
     }
 

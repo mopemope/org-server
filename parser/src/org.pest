@@ -6,18 +6,18 @@ active_time_quoted_inner     = _{
     literal_active_time_quoted
 }
 literal_active_time_quoted   = ${
-    (!("<" | ">") ~ ANY | sp)+
+    (!("<" | ">" | newline) ~ ANY)+
 }
 inactive_time_quoted         =  { "[" ~ inactive_time_quoted_inner* ~ "]" }
 inactive_time_quoted_inner   = _{
     literal_inactive_time_quoted
 }
 literal_inactive_time_quoted = ${
-    (!("[" | "]") ~ ANY | sp)+
+    (!("[" | "]" | newline) ~ ANY)+
 }
 
 literal_link = ${
-    (!("[" | "]") ~ ANY | sp)+
+    (!("[" | "]" | newline) ~ ANY)+
 }
 
 link_inner = _{
@@ -30,18 +30,18 @@ hyperlink        = { "[" ~ link ~ link_description{0, 1} ~ "]" }
 
 scheduled  = { ^"SCHEDULED:" ~ sp* ~ (active_time_quoted) }
 deadline   = { ^"DEADLINE:" ~ sp* ~ (active_time_quoted) }
-scheduling = { scheduled | deadline }
+scheduling = { sp* ~ (scheduled | deadline) ~ (sp+ ~ (scheduled | deadline))* }
 
 drawer_sep     = _{ ":" }
 property_start = _{ drawer_sep ~ ^"PROPERTIES" ~ drawer_sep }
 property_end   = _{ drawer_sep ~ ^"END" ~ drawer_sep }
-property_key   =  { (!drawer_sep ~ ANY)+ }
+property_key   =  { (!(drawer_sep | newline) ~ ANY)+ }
 property_k     = _{ drawer_sep ~ property_key ~ drawer_sep }
 property_value =  {
     (active_time_quoted | inactive_time_quoted | (!newline ~ ANY))+
 }
 property       =  { property_k ~ sp* ~ property_value ~ sp* }
-properties     =  { property_start ~ sp* ~ newline+ ~ (property ~ newline)* ~ property_end ~ sp* ~ newline* }
+properties     =  { property_start ~ sp* ~ newline+ ~ (property ~ newline)* ~ property_end ~ sp* ~ &(newline | EOI) ~ newline* }
 
 drawer_name     =  { ASCII_ALPHANUMERIC+ }
 drawer_start    = _{ drawer_sep ~ drawer_name ~ drawer_sep }
@@ -53,14 +53,14 @@ drawer_contents = ${
     (sp* ~ active_time_quoted ~ sp* | sp* ~ inactive_time_quoted ~ sp* | drawer_content)+
 }
 drawer          =  {
-    (drawer_start ~ sp* ~ newline+) ~ (drawer_contents ~ newline+)* ~ (drawer_end ~ sp* ~ newline*)
+    (drawer_start ~ sp* ~ newline+) ~ (drawer_contents ~ newline+)* ~ (drawer_end ~ sp* ~ &(newline | EOI) ~ newline*)
 }
 
 keyword_start = _{ "#+" }
 block_start   =  { keyword_start ~ ^"BEGIN" }
 block_end     =  { keyword_start ~ ^"END" }
 
-keyword_key   =  { (!(keyword_start | drawer_sep) ~ ANY)+ }
+keyword_key   =  { (!(keyword_start | drawer_sep | newline) ~ ANY)+ }
 keyword_k     = _{ keyword_start ~ keyword_key ~ drawer_sep }
 keyword_value =  { (!(newline) ~ ANY)* }
 keyword       =  { keyword_k ~ sp* ~ keyword_value ~ sp* }
@@ -69,11 +69,11 @@ keyword       =  { keyword_k ~ sp* ~ keyword_value ~ sp* }
 src_block_begin_tag = _{ keyword_start ~ ^"BEGIN_SRC" }
 src_block_end_tag   = _{ keyword_start ~ ^"END_SRC" }
 src_block_lang      =  { (!newline ~ ANY)* }
-src_block_body      =  { (!(newline ~ sp* ~ src_block_end_tag) ~ ANY)* }
-src_block           =  {
-    src_block_begin_tag ~ sp* ~ src_block_lang ~ newline ~
-    src_block_body ~ newline ~
-    sp* ~ src_block_end_tag ~ sp* ~ newline*
+src_block_end_line = _{ sp* ~ src_block_end_tag ~ sp* ~ &(newline | EOI) }
+src_block_body = { (!(newline ~ src_block_end_line) ~ ANY)* }
+src_block = {
+    sp* ~ src_block_begin_tag ~ &(sp | newline) ~ sp* ~ src_block_lang ~ newline ~
+    (!src_block_end_line ~ src_block_body ~ newline)? ~ src_block_end_line ~ newline*
 }
 
 // Plain list items
@@ -106,7 +106,7 @@ table       =  { ((table_hrule | table_row) ~ newline)+ }
 tags      =  { ":" ~ tag_inner+ ~ ":" }
 tag_inner = _{ tag ~ (":" ~ tag)* }
 tag       = ${
-    (!(":") ~ ANY)+
+    (!(":" | sp | newline) ~ ANY)+
 }
 
 // Priority cookie: [#A], [#B], [#C], etc.
@@ -114,9 +114,9 @@ priority = { "[#" ~ priority_value ~ "]" }
 priority_value = { ASCII_ALPHA }
 
 headline_symbol = { "*"+ }
-todo_status     = { (^"TODO" | ^"DOING" | ^"DONE" | ^"NEXT" | ^"WAITING" | ^"CANCELLED" | ^"CANCELED" | ^"HOLD" | ^"SOMEDAY") }
-headline_title  = { (!(tags | newline) ~ ANY)+ }
-headline        = { sp* ~ headline_symbol ~ sp* ~ todo_status{0,1} ~ sp* ~ priority{0,1} ~ sp* ~ headline_title ~ sp* ~ tags* }
+todo_status     = { (^"TODO" | ^"DOING" | ^"DONE" | ^"NEXT" | ^"WAITING" | ^"CANCELLED" | ^"CANCELED" | ^"HOLD" | ^"SOMEDAY") ~ &(sp | newline | EOI) }
+headline_title  = { (!(tags ~ sp* ~ (newline | EOI) | newline) ~ ANY)+ }
+headline        = { headline_symbol ~ sp+ ~ todo_status{0,1} ~ sp* ~ priority{0,1} ~ sp* ~ headline_title? ~ sp* ~ tags* ~ sp* }
 
 section_text = { !headline ~ (!NEWLINE ~ ANY)+ }
 section_link = { !headline ~ (!NEWLINE ~ hyperlink) }
@@ -134,24 +134,24 @@ section_content = _{
 // NOTE: plain_list MUST come before section_content to prevent list items
 // from being consumed as plain text.
 section_meta = _{
-    scheduling ~ newline*
-  | properties ~ newline*
-  | drawer ~ newline*
-  | src_block ~ newline*
-  | keyword ~ newline*
-  | plain_list ~ newline*
-  | table ~ newline*
+    scheduling ~ sp* ~ (newline | &EOI)
+  | properties
+  | drawer
+  | src_block
+  | keyword ~ (newline | &EOI)
+  | plain_list
+  | table
 }
-section      =  {
-    headline ~ (newline+ ~ (section_meta | section_content | newline+)*)?
+section = {
+    headline ~ (newline | &EOI) ~ (section_meta | section_content | newline+)*
 }
 
+// Free text before the first headline is part of the document. An entire source
+// block stays together even when its example code contains lines starting with stars.
+preamble_block = { src_block }
+preamble_text = { !headline ~ (!newline ~ ANY)+ }
 org = {
-    (sp | newline)* ~
-    properties* ~ newline* ~
-    drawer* ~ newline* ~
-    (keyword ~ newline)* ~ newline* ~
-    (section ~ newline*)* ~
-    (sp | newline)* ~
-    EOI
+    SOI ~ (preamble_block | properties | drawer | keyword ~ (newline | &EOI) |
+           scheduling ~ sp* ~ (newline | &EOI) | preamble_text | newline)* ~
+    (section ~ newline*)* ~ EOI
 }

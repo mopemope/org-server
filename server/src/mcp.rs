@@ -1,14 +1,14 @@
 use std::{
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use crate::watcher::OrgCache;
 use anyhow::{Context, Result as AnyResult};
 use rmcp::{
     ErrorData as McpError, Json,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{Implementation, ServerCapabilities, ServerInfo},
+    model::{Implementation, ServerCapabilities, ServerConfig},
     schemars::{self, JsonSchema},
     serde::{Deserialize, Serialize},
     tool, tool_handler, tool_router,
@@ -16,9 +16,7 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
-use std::collections::HashMap;
 use tokio::fs;
-use tokio::sync::{RwLock, mpsc::Receiver}; // Added Receiver, RwLock
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
@@ -33,11 +31,11 @@ pub struct OrgMcpServer {
     file_resolver: Arc<FileResolver>,
     org_paths: Vec<PathBuf>, // Changed from Arc<Vec<PathBuf>>
     tool_router: ToolRouter<Self>,
-    state: Arc<RwLock<HashMap<PathBuf, org_parser::Org>>>, // Added
+    state: OrgCache,
 }
 
 impl OrgMcpServer {
-    pub fn new(file_resolver: Arc<FileResolver>, config: &Config) -> Self {
+    pub fn new(file_resolver: Arc<FileResolver>, config: &Config, state: OrgCache) -> Self {
         let org_paths = config
             .org_path
             .iter()
@@ -48,7 +46,7 @@ impl OrgMcpServer {
             file_resolver,
             org_paths, // No longer Arc::new
             tool_router: Self::tool_router(),
-            state: Arc::new(RwLock::new(HashMap::new())), // Initialized
+            state,
         }
     }
 
@@ -160,45 +158,33 @@ pub async fn start_mcp_server(
     port: u16,
     file_resolver: Arc<FileResolver>,
     config: &Config,
-    mut mcp_rx: Receiver<org_parser::Org>,
+    cache: OrgCache,
 ) -> AnyResult<McpServerHandle> {
-    let bind: SocketAddr = format!("{}:{}", host, port).parse()?;
-    let handler = OrgMcpServer::new(file_resolver.clone(), config);
-    let state_ref: Arc<RwLock<HashMap<PathBuf, org_parser::Org>>> = Arc::clone(&handler.state);
-
-    tokio::spawn(async move {
-        while let Some(org) = mcp_rx.recv().await {
-            if let Some(filename) = &org.filename {
-                let path = PathBuf::from(filename);
-                // Watcher sends a mostly empty Org with just the filename for deletions
-                if org.sections.is_empty() && org.keywords.is_empty() && org.properties.is_empty() {
-                    state_ref.write().await.remove(&path);
-                } else {
-                    state_ref.write().await.insert(path, org);
-                }
-            }
-        }
-    });
-
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    let bind = listener.local_addr()?;
+    let handler = OrgMcpServer::new(file_resolver, config, cache);
     let ct = CancellationToken::new();
     let session_manager = Arc::new(LocalSessionManager::default());
 
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         session_manager,
-        StreamableHttpServerConfig {
-            stateful_mode: true,
-            sse_keep_alive: None,
-            cancellation_token: ct.child_token(),
-            ..Default::default()
-        },
+        StreamableHttpServerConfig::default()
+            .enforce_origin_validation()
+            .with_allowed_origins(config.mcp_allowed_origins.clone())
+            .with_sse_keep_alive(None)
+            .with_cancellation_token(ct.child_token())
+            .with_allowed_hosts(
+                ["localhost", "127.0.0.1", "::1", host]
+                    .into_iter()
+                    .chain(config.mcp_allowed_hosts.iter().map(String::as_str)),
+            ),
     );
 
     let router = axum::Router::new()
         .route(MCP_SSE_PATH, axum::routing::any_service(service.clone()))
         .route(MCP_POST_PATH, axum::routing::any_service(service));
-
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
 
     info!(
         address = %bind,
@@ -309,11 +295,18 @@ impl OrgMcpServer {
         let params = params.0;
         let days = params.days.unwrap_or(7).min(3650);
         let mut items = Vec::new();
-        let now = chrono::Local::now().naive_local();
-        let max_date = now + chrono::Duration::days(days as i64);
+        let now = jiff::ZonedDateTime::now().datetime();
+        let max_date = now + std::time::Duration::from_secs(days as u64 * 86400);
 
         for (org, path) in self.walk_org_files().await {
-            self.collect_agenda(&org.sections, &mut items, &path, now, max_date);
+            let file = self.resolve_relative_path(&path);
+            let window = now..=max_date;
+            for stamp in &org.scheduling {
+                if let Some(item) = agenda_item(stamp, &file, None, &window) {
+                    items.push(item);
+                }
+            }
+            Self::collect_agenda(&org.sections, &mut items, &file, &window);
         }
 
         Ok(Json(GetAgendaResponse { items }))
@@ -366,35 +359,18 @@ impl OrgMcpServer {
     }
 
     fn collect_agenda(
-        &self,
         sections: &[org_parser::Section],
         items: &mut Vec<AgendaItem>,
-        file_path: &Path,
-        now: chrono::NaiveDateTime,
-        max_date: chrono::NaiveDateTime,
+        file: &str,
+        window: &std::ops::RangeInclusive<jiff::civil::DateTime>,
     ) {
         for section in sections {
-            for scheduling in &section.scheduling {
-                let (item_type, date_str) = match scheduling {
-                    org_parser::Scheduling::Scheduled(_, _, date) => ("SCHEDULED", date),
-                    org_parser::Scheduling::Deadline(_, _, date) => ("DEADLINE", date),
-                };
-
-                if let Some(parsed_date) = org_parser::reminder::parse_scheduling_datetime(date_str)
-                    && parsed_date >= now
-                    && parsed_date <= max_date
-                {
-                    let rel_path = self.resolve_relative_path(file_path);
-                    items.push(AgendaItem {
-                        file: rel_path,
-                        line: section.pos.line,
-                        headline: section.title.trim().to_string(),
-                        item_type: item_type.to_string(),
-                        date: date_str.clone(),
-                    });
+            for stamp in &section.scheduling {
+                if let Some(item) = agenda_item(stamp, file, Some(section.pos.line), window) {
+                    items.push(item);
                 }
             }
-            self.collect_agenda(&section.sections, items, file_path, now, max_date);
+            Self::collect_agenda(&section.sections, items, file, window);
         }
     }
 
@@ -589,10 +565,10 @@ impl OrgMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl rmcp::ServerHandler for OrgMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("org-server-mcp", env!("CARGO_PKG_VERSION"))
                     .with_title("Org Server MCP")
@@ -600,6 +576,26 @@ impl rmcp::ServerHandler for OrgMcpServer {
             )
             .with_instructions("Search and inspect Org-mode files managed by org-server.")
     }
+}
+
+fn agenda_item(
+    stamp: &org_parser::Scheduling,
+    file: &str,
+    headline_line: Option<usize>,
+    window: &std::ops::RangeInclusive<jiff::civil::DateTime>,
+) -> Option<AgendaItem> {
+    let (kind, pos, title, date) = match stamp {
+        org_parser::Scheduling::Scheduled(pos, title, date) => ("SCHEDULED", pos, title, date),
+        org_parser::Scheduling::Deadline(pos, title, date) => ("DEADLINE", pos, title, date),
+    };
+    let time = org_parser::reminder::parse_scheduling_datetime(date)?;
+    window.contains(&time).then(|| AgendaItem {
+        file: file.into(),
+        line: headline_line.unwrap_or(pos.line),
+        headline: title.trim().into(),
+        item_type: kind.into(),
+        date: date.clone(),
+    })
 }
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
@@ -783,6 +779,8 @@ mod tests {
             server_host: "127.0.0.1".to_string(),
             mcp_host: "127.0.0.1".to_string(),
             mcp_port: 3001,
+            mcp_allowed_hosts: vec![],
+            mcp_allowed_origins: vec![],
         }
     }
 
@@ -798,7 +796,7 @@ mod tests {
 
         let config = build_test_config(temp_dir.path());
         let resolver = Arc::new(FileResolver::new(&config));
-        let server = OrgMcpServer::new(resolver, &config);
+        let server = OrgMcpServer::new(resolver, &config, OrgCache::default());
 
         let matches = server.collect_search_matches("TODO", false, 10).await?;
 
@@ -818,7 +816,7 @@ mod tests {
 
         let config = build_test_config(temp_dir.path());
         let resolver = Arc::new(FileResolver::new(&config));
-        let server = OrgMcpServer::new(Arc::clone(&resolver), &config);
+        let server = OrgMcpServer::new(Arc::clone(&resolver), &config, OrgCache::default());
 
         let result = server
             .get_org_file_content(Parameters(GetOrgFileParams {
@@ -841,7 +839,7 @@ mod tests {
 
         let config = build_test_config(temp_dir.path());
         let resolver = Arc::new(FileResolver::new(&config));
-        let server = OrgMcpServer::new(Arc::clone(&resolver), &config);
+        let server = OrgMcpServer::new(Arc::clone(&resolver), &config, OrgCache::default());
 
         let result = server
             .update_todo_status(Parameters(UpdateTodoStatusParams {
@@ -871,7 +869,7 @@ mod tests {
 
         let config = build_test_config(temp_dir.path());
         let resolver = Arc::new(FileResolver::new(&config));
-        let server = OrgMcpServer::new(Arc::clone(&resolver), &config);
+        let server = OrgMcpServer::new(Arc::clone(&resolver), &config, OrgCache::default());
 
         let result = server
             .append_task(Parameters(AppendTaskParams {
@@ -899,7 +897,7 @@ mod tests {
 
         let config = build_test_config(temp_dir.path());
         let resolver = Arc::new(FileResolver::new(&config));
-        let server = OrgMcpServer::new(Arc::clone(&resolver), &config);
+        let server = OrgMcpServer::new(Arc::clone(&resolver), &config, OrgCache::default());
 
         let result = server
             .update_scheduling(Parameters(UpdateSchedulingParams {
@@ -924,14 +922,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agenda_includes_document_and_section_schedules() -> AnyResult<()> {
+        let root = TempDir::new()?;
+        let config = build_test_config(root.path());
+        let path = root.path().join("team.org");
+        let date =
+            (jiff::ZonedDateTime::now().datetime() + std::time::Duration::from_secs(86400)).date();
+        let body = format!("#+TITLE: Team\nSCHEDULED: <{date}>\n* Meeting\nDEADLINE: <{date}>\n");
+        let org = org_parser::parse(&mut org_parser::Context::new(), &body)?;
+        let cache = OrgCache::default();
+        cache.write().await.insert(path, org);
+        let server = OrgMcpServer::new(Arc::new(FileResolver::new(&config)), &config, cache);
+        let agenda = server
+            .get_agenda(Parameters(GetAgendaParams { days: Some(7) }))
+            .await?;
+        assert_eq!(agenda.0.items.len(), 2);
+        assert_eq!(agenda.0.items[0].headline, "Team");
+        assert_eq!(agenda.0.items[0].line, 2);
+        assert_eq!(agenda.0.items[1].line, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_start_mcp_server() -> AnyResult<()> {
         let temp_dir = TempDir::new()?;
         let config = build_test_config(temp_dir.path());
         let resolver = Arc::new(FileResolver::new(&config));
-        let (_tx, rx) = tokio::sync::mpsc::channel(1);
 
         // Start server on an ephemeral port to avoid conflicts
-        let handle = match super::start_mcp_server("127.0.0.1", 0, resolver, &config, rx).await {
+        let handle = match super::start_mcp_server(
+            "127.0.0.1",
+            0,
+            resolver,
+            &config,
+            OrgCache::default(),
+        )
+        .await
+        {
             Ok(handle) => handle,
             Err(err) => {
                 let is_permission_error = err

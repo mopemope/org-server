@@ -1,9 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, io::Write, path::Path};
 use tracing::{info, warn};
 
 #[derive(Debug, Deserialize, Clone)]
@@ -16,6 +13,10 @@ pub struct Config {
     pub mcp_host: String,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub mcp_allowed_origins: Vec<String>,
 }
 
 pub fn parse_config(path: &Path) -> Result<Config> {
@@ -33,13 +34,14 @@ pub fn parse_config(path: &Path) -> Result<Config> {
 }
 
 fn expand_org_path(path: &str) -> Result<String> {
-    shellexpand::full(path)
-        .map(|expanded| expanded.into_owned())
-        .map_err(|err| anyhow::anyhow!("failed to expand org_path '{}': {}", path, err))
-}
-
-fn escape_toml_basic_string(input: &str) -> String {
-    input.replace('\\', "\\\\").replace('"', "\\\"")
+    let expanded =
+        shellexpand::full(path).with_context(|| format!("failed to expand org_path '{path}'"))?;
+    let absolute = std::path::absolute(expanded.as_ref())?;
+    Ok(absolute
+        .canonicalize()
+        .unwrap_or(absolute)
+        .display()
+        .to_string())
 }
 
 pub fn write_default_config(path: &Path) -> Result<()> {
@@ -52,27 +54,30 @@ pub fn write_default_config(path: &Path) -> Result<()> {
             .with_context(|| format!("failed to create config dir {}", parent.display()))?;
     }
 
-    let org_dir = default_org_dir();
-    let escaped_org_dir = escape_toml_basic_string(&org_dir.display().to_string());
+    let org_dir = if std::env::home_dir().is_some() {
+        "~/org"
+    } else {
+        "./org"
+    };
     let template = format!(
-        "org_path = [\"{}\"]\nserver_port = 3000\nserver_host = \"127.0.0.1\"\nmcp_host = \"127.0.0.1\"\nmcp_port = 3001\n",
-        escaped_org_dir
+        "org_path = [\"{org_dir}\"]\nserver_port = 3000\nserver_host = \"127.0.0.1\"\nmcp_host = \"127.0.0.1\"\nmcp_port = 3001\n"
     );
-    fs::write(path, template)
-        .with_context(|| format!("failed to write default config {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(template.as_bytes())?;
+    match file.persist_noclobber(path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("failed to create {}", path.display())),
+    }
     warn!(
         "Config file not found. Generated default config at {}",
         path.display()
     );
     Ok(())
-}
-
-fn default_org_dir() -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
-        home.join("org")
-    } else {
-        PathBuf::from("./org")
-    }
 }
 
 fn default_mcp_host() -> String {
@@ -102,7 +107,8 @@ mod tests {
         )?;
 
         let config = parse_config(&config_path)?;
-        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("home dir is unavailable"))?;
+        let home =
+            std::env::home_dir().ok_or_else(|| anyhow::anyhow!("home dir is unavailable"))?;
         assert_eq!(config.org_path[0], home.join("org").display().to_string());
         Ok(())
     }

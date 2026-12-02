@@ -61,53 +61,70 @@ fn process_sections_with_depth_limit(
     config: &JsonConversionConfig,
     current_depth: usize,
 ) -> Result<Vec<SafeSection>, JsonConversionError> {
-    if current_depth >= config.max_depth {
-        return Err(JsonConversionError::MaxDepthExceeded {
-            depth: current_depth,
-        });
-    }
-
     let mut result = Vec::new();
 
     for section in sections {
         if !config.include_empty_sections
             && section.contents.is_empty()
             && section.sections.is_empty()
+            && section.tags.is_empty()
+            && section.todo_status.is_none()
+            && section.priority.is_none()
+            && section.drawers.is_empty()
+            && section.properties.iter().all(|drawer| {
+                drawer
+                    .children
+                    .iter()
+                    .all(|prop| prop.key.eq_ignore_ascii_case("ID"))
+            })
+            && section.keywords.is_empty()
+            && section.code_blocks.is_empty()
+            && section.lists.is_empty()
+            && section.tables.is_empty()
+            && section.scheduling.is_empty()
         {
             continue;
         }
 
-        let safe_section = SafeSection {
-            pos: if config.include_position {
-                Some(section.pos.clone())
-            } else {
-                None
-            },
-            id: section.id.clone(),
-            headline_symbol: section.headline_symbol.clone(),
-            todo_status: section.todo_status.clone(),
-            priority: section.priority.clone(),
-            title: section.title.clone(),
-            tags: section.tags.clone(),
-            drawers: convert_drawers(&section.drawers, config),
-            properties: convert_properties(&section.properties, config),
-            keywords: convert_keywords(&section.keywords, config),
-            contents: convert_rows(&section.contents, config),
-            code_blocks: convert_code_blocks(&section.code_blocks, config),
-            lists: convert_lists(&section.lists, config),
-            tables: convert_tables(&section.tables, config),
-            scheduling: convert_scheduling(&section.scheduling, config),
-            sections: process_sections_with_depth_limit(
-                &section.sections,
-                config,
-                current_depth + 1,
-            )?,
-        };
-
+        let safe_section = convert_section(section, config, current_depth)?;
         result.push(safe_section);
     }
 
     Ok(result)
+}
+
+fn convert_section(
+    section: &Section,
+    config: &JsonConversionConfig,
+    current_depth: usize,
+) -> Result<SafeSection, JsonConversionError> {
+    if current_depth >= config.max_depth {
+        return Err(JsonConversionError::MaxDepthExceeded {
+            depth: current_depth,
+        });
+    }
+    Ok(SafeSection {
+        pos: if config.include_position {
+            Some(section.pos.clone())
+        } else {
+            None
+        },
+        id: section.id.clone(),
+        headline_symbol: section.headline_symbol.clone(),
+        todo_status: section.todo_status.clone(),
+        priority: section.priority.clone(),
+        title: section.title.clone(),
+        tags: section.tags.clone(),
+        drawers: convert_drawers(&section.drawers, config),
+        properties: convert_properties(&section.properties, config),
+        keywords: convert_keywords(&section.keywords, config),
+        contents: convert_rows(&section.contents, config),
+        code_blocks: convert_code_blocks(&section.code_blocks, config),
+        lists: convert_lists(&section.lists, config),
+        tables: convert_tables(&section.tables, config),
+        scheduling: convert_scheduling(&section.scheduling, config),
+        sections: process_sections_with_depth_limit(&section.sections, config, current_depth + 1)?,
+    })
 }
 
 /// Drawerの変換
@@ -469,6 +486,8 @@ struct SafeSection {
 /// 位置情報を制御可能なOrg
 #[derive(Debug, Serialize, Deserialize)]
 struct SafeOrg {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    contents: Vec<SafeRow>,
     filename: Option<String>,
     id: Option<String>,
     title: Option<String>,
@@ -487,6 +506,7 @@ impl Org {
         config: &JsonConversionConfig,
     ) -> Result<String, JsonConversionError> {
         let safe_org = SafeOrg {
+            contents: convert_rows(&self.contents, config),
             filename: self.filename.clone(),
             id: self.id.clone(),
             title: self.title.clone(),
@@ -541,6 +561,7 @@ impl Org {
         config: &JsonConversionConfig,
     ) -> Result<(), JsonConversionError> {
         let safe_org = SafeOrg {
+            contents: convert_rows(&self.contents, config),
             filename: self.filename.clone(),
             id: self.id.clone(),
             title: self.title.clone(),
@@ -579,28 +600,7 @@ impl Org {
         }
 
         if let Some(section) = find_section_by_id(&self.sections, section_id) {
-            let safe_section = SafeSection {
-                pos: if config.include_position {
-                    Some(section.pos.clone())
-                } else {
-                    None
-                },
-                id: section.id.clone(),
-                headline_symbol: section.headline_symbol.clone(),
-                todo_status: section.todo_status.clone(),
-                priority: section.priority.clone(),
-                title: section.title.clone(),
-                tags: section.tags.clone(),
-                drawers: convert_drawers(&section.drawers, config),
-                properties: convert_properties(&section.properties, config),
-                keywords: convert_keywords(&section.keywords, config),
-                contents: convert_rows(&section.contents, config),
-                code_blocks: convert_code_blocks(&section.code_blocks, config),
-                lists: convert_lists(&section.lists, config),
-                tables: convert_tables(&section.tables, config),
-                scheduling: convert_scheduling(&section.scheduling, config),
-                sections: process_sections_with_depth_limit(&section.sections, config, 0)?,
-            };
+            let safe_section = convert_section(section, config, 0)?;
 
             if config.pretty_print {
                 Ok(Some(serde_json::to_string_pretty(&safe_section)?))
@@ -616,6 +616,11 @@ impl Org {
 /// SafeOrgからOrgへの変換
 fn convert_safe_org_to_org(safe_org: SafeOrg) -> Org {
     Org {
+        contents: safe_org
+            .contents
+            .into_iter()
+            .map(convert_safe_row_to_row)
+            .collect(),
         filename: safe_org.filename,
         id: safe_org.id,
         title: safe_org.title,

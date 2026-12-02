@@ -80,7 +80,7 @@ If the default config file does not exist, `org-server` creates a template autom
 
 ### MCP (Model Context Protocol)
 
-The server exposes MCP tools via SSE transport at `http://<mcp_host>:<mcp_port>/mcp/sse`.
+The server exposes MCP tools via Streamable HTTP at `http://<mcp_host>:<mcp_port>/mcp/sse`.
 
 Available MCP tools:
 
@@ -177,6 +177,10 @@ org_path = ["~/org"]
 server_port = 3000
 mcp_host = "127.0.0.1"  # optional, default: 127.0.0.1
 mcp_port = 3001          # optional, default: 3001
+# When connecting through a proxy or a wildcard bind, list the host clients send.
+# mcp_allowed_hosts = ["org.example.com"]
+# Browser clients must send a trusted Origin. Native clients can omit Origin.
+# mcp_allowed_origins = ["https://org.example.com:443"]
 ```
 
 ## Development

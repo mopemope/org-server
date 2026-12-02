@@ -2,7 +2,11 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(test)]
 use tokio::fs;
+mod document;
+mod outline;
+use document::Document;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -19,256 +23,38 @@ pub enum TargetEntry {
     },
 }
 
-/// Helper function to perform an atomic file write to prevent data corruption
-async fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    // Write to a temporary file in the same directory, then rename it to the target file.
-    // This ensures atomic replacement on most POSIX and Windows file systems.
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let temp_dir = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-
-    // We use tempfile::Builder to create a temp file securely in the same directory
-    // Note: async tempfile creation isn't easily available, so we use spawn_blocking
-    // or just generate a random name and use tokio::fs.
-    let temp_name = format!(".{}.tmp", uuid::Uuid::new_v4());
-    let temp_path = temp_dir.join(&temp_name);
-
-    // Write content to temp file
-    fs::write(&temp_path, content).await.map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to write to temporary file {}: {}",
-            temp_path.display(),
-            e
-        )
-    })?;
-
-    // Atomic rename
-    fs::rename(&temp_path, path).await.map_err(|e| {
-        // Attempt to clean up temp file if rename fails
-        let temp_path_clone = temp_path.clone();
-        tokio::spawn(async move {
-            let _ = fs::remove_file(temp_path_clone).await;
-        });
-        anyhow::anyhow!(
-            "Failed to atomically rename {} to {}: {}",
-            temp_path.display(),
-            path.display(),
-            e
-        )
-    })?;
-
-    Ok(())
-}
-
-impl TargetEntry {
-    pub fn resolve(&self, content: &str) -> Result<usize> {
-        let mut org_ctx = org_parser::Context::new();
-        match self {
-            TargetEntry::Id { id } => {
-                let org = org_parser::parse(&mut org_ctx, content)
-                    .map_err(|e| anyhow::anyhow!("Parse error: {:?}", e))?;
-                if let Some(line) = find_section_by_id(&org.sections, id) {
-                    Ok(line)
-                } else {
-                    Err(anyhow::anyhow!("Entry with id {} not found", id))
-                }
-            }
-            TargetEntry::Path { path } => {
-                let org = org_parser::parse(&mut org_ctx, content)
-                    .map_err(|e| anyhow::anyhow!("Parse error: {:?}", e))?;
-                if let Some(line) = find_section_by_path(&org.sections, path, 0) {
-                    Ok(line)
-                } else {
-                    Err(anyhow::anyhow!("Entry with path {:?} not found", path))
-                }
-            }
-            TargetEntry::Line {
-                line_number,
-                expected_title,
-            } => {
-                if let Some(expected) = expected_title {
-                    let lines: Vec<&str> = content.split('\n').collect();
-                    let target_idx = line_number.saturating_sub(1);
-                    if target_idx >= lines.len() {
-                        return Err(anyhow::anyhow!("Line {} out of bounds", line_number));
-                    }
-                    let line = lines[target_idx];
-
-                    let org = org_parser::parse(&mut org_ctx, &format!("{}\n", line))
-                        .map_err(|e| anyhow::anyhow!("Parse error: {:?}", e))?;
-                    if let Some(sec) = org.sections.first() {
-                        if sec.title.trim() != expected.trim() {
-                            return Err(anyhow::anyhow!(
-                                "Headline title mismatch. Expected '{}', got '{}'",
-                                expected,
-                                sec.title.trim()
-                            ));
-                        }
-                    } else {
-                        return Err(anyhow::anyhow!("Line {} is not a headline", line_number));
-                    }
-                }
-                Ok(*line_number)
-            }
-        }
-    }
-}
-
-fn get_level(sec: &org_parser::Section) -> usize {
-    sec.headline_symbol.len()
-}
-
-fn find_section_by_id(sections: &[org_parser::Section], id: &str) -> Option<usize> {
-    for sec in sections {
-        if sec.id == id {
-            return Some(sec.pos.line);
-        }
-        if let Some(line) = find_section_by_id(&sec.sections, id) {
-            return Some(line);
-        }
-    }
-    None
-}
-
-fn find_section_by_path(
-    sections: &[org_parser::Section],
-    path: &[String],
-    depth: usize,
-) -> Option<usize> {
-    if path.is_empty() || depth >= path.len() {
-        return None;
-    }
-
-    // org_parser parses sections mostly as a flat list, but occasionally might nest them.
-    // To support a hierarchy like "Parent" -> "Child", we find "Parent" and then look for "Child"
-    // among subsequent sections that have a STRICTLY GREATER level, until we hit a section
-    // with level <= Parent's level.
-
-    let target_title = &path[depth];
-
-    for (i, sec) in sections.iter().enumerate() {
-        if sec.title.trim() == target_title.trim() {
-            if depth == path.len() - 1 {
-                return Some(sec.pos.line);
-            }
-
-            let parent_level = get_level(sec);
-
-            // Sub-headlines could be strictly inside `sec.sections` or coming after `sec` in `sections`.
-            // First check explicitly nested ones:
-            if let Some(line) = find_section_by_path(&sec.sections, path, depth + 1) {
-                return Some(line);
-            }
-
-            // Then check siblings in the flat list that act as children (level > parent_level)
-            let mut children_flat = Vec::new();
-            for sibling in &sections[i + 1..] {
-                if get_level(sibling) <= parent_level {
-                    break; // Reached next sibling or upper level, stop collecting children
-                }
-                children_flat.push(sibling.clone());
-            }
-
-            if let Some(line) = find_section_by_path(&children_flat, path, depth + 1) {
-                return Some(line);
-            }
-        } else {
-            // Search inside explicitly nested sections (if any)
-            if let Some(line) = find_section_by_path(&sec.sections, path, depth) {
-                return Some(line);
-            }
-        }
-    }
-    None
-}
-
-fn find_status_at_line(sections: &[org_parser::Section], line: usize) -> Option<String> {
-    for section in sections {
-        if section.pos.line == line {
-            return section.todo_status.clone();
-        }
-        if let Some(res) = find_status_at_line(&section.sections, line) {
-            return Some(res);
-        }
-    }
-    None
-}
-
 pub async fn do_update_todo_status(
     resolved: &Path,
     target: &TargetEntry,
     new_status: &str,
 ) -> Result<String> {
-    let content = fs::read_to_string(resolved).await?;
-    let headline_line_number = target.resolve(&content)?;
-    let target_idx = headline_line_number.saturating_sub(1);
-
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    if target_idx >= lines.len() {
-        return Err(anyhow::anyhow!(
-            "Line {} out of bounds",
-            headline_line_number
-        ));
-    }
-
-    let target_line = lines[target_idx];
-    let parts: Vec<&str> = target_line.splitn(2, ' ').collect();
-    if parts.is_empty() || !parts[0].starts_with('*') {
-        return Err(anyhow::anyhow!(
-            "Line {} is not a headline",
-            headline_line_number
-        ));
-    }
-
-    let mut existing_status = None;
-    if let Ok(org) = org_parser::parse(&mut org_parser::Context::new(), &content) {
-        existing_status = find_status_at_line(&org.sections, headline_line_number);
-    }
-
-    let prefix = format!("{} ", parts[0]);
-    let mut new_line = target_line.to_string();
-
+    let doc = Document::read(resolved).await?;
+    let content = &doc.content;
+    let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
+    let selected = target.select(&org, content.lines().count())?;
+    let section = selected.section;
+    let headline_line_number = section.pos.line;
+    let target_idx = selected.index;
+    let line = content
+        .lines()
+        .nth(target_idx)
+        .expect("selected headline exists")
+        .trim_start();
+    let mut rest = line[section.headline_symbol.len()..].trim_start();
     let new_status_clean = new_status.trim();
-
-    if let Some(old_status) = existing_status {
-        if target_line[prefix.len()..].starts_with(&old_status) {
-            let rest_idx = prefix.len() + old_status.len();
-            let rest = target_line[rest_idx..].trim_start();
-
-            if new_status_clean.is_empty() {
-                new_line = format!("{}{}", prefix, rest);
-            } else {
-                new_line = format!(
-                    "{}{}{}",
-                    prefix,
-                    new_status_clean,
-                    if rest.is_empty() { "" } else { " " }
-                );
-                new_line.push_str(rest);
-            }
-        }
-    } else {
-        // No existing status, insert after asterisks
-        let rest = parts.get(1).unwrap_or(&"").trim_start();
-        if new_status_clean.is_empty() {
-            new_line = format!("{}{}", prefix, rest);
-        } else {
-            new_line = format!(
-                "{}{}{}",
-                prefix,
-                new_status_clean,
-                if rest.is_empty() { "" } else { " " }
-            );
-            new_line.push_str(rest);
-        }
+    if let Some(status) = &section.todo_status {
+        rest = rest.strip_prefix(status).unwrap_or(rest).trim_start();
     }
+    let fields = [new_status_clean, rest];
+    let headline = fields
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let new_line = format!("{} {headline}", section.headline_symbol);
 
-    lines[target_idx] = &new_line;
-
-    atomic_write(resolved, &lines.join("\n")).await?;
+    doc.replace_lines(target_idx..target_idx + 1, Some(&new_line))
+        .await?;
 
     Ok(format!(
         "Successfully updated line {} to status '{}'",
@@ -296,17 +82,10 @@ pub async fn do_append_task(
         new_line.push_str(&format!(" :{}:", tgs.join(":")));
     }
 
-    let mut content = fs::read_to_string(resolved)
-        .await
-        .unwrap_or_else(|_| String::new());
-
-    if !content.ends_with('\n') && !content.is_empty() {
-        content.push('\n');
-    }
-    content.push_str(&new_line);
-    content.push('\n');
-
-    atomic_write(resolved, &content).await?;
+    Document::read(resolved)
+        .await?
+        .append_line(&new_line)
+        .await?;
 
     Ok(format!("Successfully appended task '{}'", title))
 }
@@ -317,9 +96,10 @@ pub async fn do_update_scheduling(
     scheduling_type: &str,
     timestamp: &str,
 ) -> Result<String> {
-    let content = fs::read_to_string(resolved).await?;
-    let headline_line_number = target.resolve(&content)?;
-    let target_idx = headline_line_number.saturating_sub(1);
+    let doc = Document::read(resolved).await?;
+    let content = &doc.content;
+    let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
+    let selected = target.select(&org, content.lines().count())?;
     let s_type = scheduling_type.trim().to_uppercase();
 
     if s_type != "SCHEDULED" && s_type != "DEADLINE" {
@@ -328,48 +108,37 @@ pub async fn do_update_scheduling(
         ));
     }
 
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    if target_idx >= lines.len() {
-        return Err(anyhow::anyhow!(
-            "Line {} out of bounds",
-            headline_line_number
-        ));
-    }
-
-    let target_line = lines[target_idx];
-    if !target_line.starts_with('*') {
-        return Err(anyhow::anyhow!(
-            "Line {} is not a headline",
-            headline_line_number
-        ));
-    }
-
-    let new_schedule_str = format!("{}: {}", s_type, timestamp);
-
-    // Find existing line that exactly matches our prefix.
-    let mut found_existing_line = None;
-    for (i, line) in lines.iter().enumerate().skip(target_idx + 1) {
-        let line_trim = line.trim_start();
-        if line_trim.starts_with('*') {
-            break; // next headline
-        }
-        if line_trim.starts_with(&s_type) {
-            found_existing_line = Some(i);
-            break;
-        }
-    }
-
-    let new_schedule_str_owned = new_schedule_str;
-
-    if let Some(idx) = found_existing_line {
-        // Replace existing schedule
-        lines[idx] = &new_schedule_str_owned;
+    let existing = selected
+        .section
+        .scheduling
+        .iter()
+        .find_map(|entry| match entry {
+            org_parser::Scheduling::Scheduled(pos, _, value) if s_type == "SCHEDULED" => {
+                Some((pos, value))
+            }
+            org_parser::Scheduling::Deadline(pos, _, value) if s_type == "DEADLINE" => {
+                Some((pos, value))
+            }
+            _ => None,
+        });
+    let (range, replacement) = if let Some((pos, old)) = existing {
+        let line = content
+            .lines()
+            .nth(pos.line - 1)
+            .ok_or_else(|| anyhow::anyhow!("Invalid timestamp line"))?;
+        // Pest columns count Unicode characters; string replacement uses byte offsets.
+        let (start, _) = line
+            .char_indices()
+            .nth(pos.col - 2)
+            .ok_or_else(|| anyhow::anyhow!("Invalid timestamp position"))?;
+        let mut changed = line.to_owned();
+        changed.replace_range(start..start + old.len() + 2, timestamp);
+        (pos.line - 1..pos.line, changed)
     } else {
-        // Insert right after headline
-        lines.insert(target_idx + 1, &new_schedule_str_owned);
-    }
-
-    atomic_write(resolved, &lines.join("\n")).await?;
+        let next = selected.index + 1;
+        (next..next, format!("{s_type}: {timestamp}"))
+    };
+    doc.replace_lines(range, Some(&replacement)).await?;
 
     Ok(format!("Successfully updated {}", s_type))
 }
@@ -415,61 +184,21 @@ mod tests {
     }
 }
 
-pub fn get_headline_level(line: &str) -> Option<usize> {
-    if line.starts_with('*') {
-        let level = line.chars().take_while(|&c| c == '*').count();
-        if line[level..].starts_with(' ') || line[level..].is_empty() {
-            return Some(level);
-        }
-    }
-    None
-}
-
-pub fn find_subtree_end(lines: &[&str], start_idx: usize) -> usize {
-    let Some(level) = get_headline_level(lines[start_idx]) else {
-        return start_idx + 1;
-    };
-
-    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
-        if let Some(l) = get_headline_level(line)
-            && l <= level
-        {
-            return i;
-        }
-    }
-    lines.len()
-}
-
-pub fn find_next_headline(lines: &[&str], start_idx: usize) -> usize {
-    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
-        if get_headline_level(line).is_some() {
-            return i;
-        }
-    }
-    lines.len()
-}
-
 pub async fn do_insert_content(
     resolved: &Path,
     target: &TargetEntry,
     content_to_insert: &str,
 ) -> Result<String> {
-    let content = fs::read_to_string(resolved).await?;
-    let target_line_number = target.resolve(&content)?;
-    let target_idx = target_line_number.saturating_sub(1);
-
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    if target_idx >= lines.len() {
-        return Err(anyhow::anyhow!("Line {} out of bounds", target_line_number));
-    }
-
-    let insert_str = content_to_insert.to_string();
-
-    // Insert after the target_idx
-    lines.insert(target_idx + 1, &insert_str);
-
-    atomic_write(resolved, &lines.join("\n")).await?;
-
+    let doc = Document::read(resolved).await?;
+    let content = &doc.content;
+    let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
+    let selected = target.select(&org, content.lines().count())?;
+    let target_line_number = selected.section.pos.line;
+    doc.replace_lines(
+        target_line_number..target_line_number,
+        Some(content_to_insert),
+    )
+    .await?;
     Ok(format!(
         "Successfully inserted content after line {}",
         target_line_number
@@ -482,71 +211,30 @@ pub async fn do_update_headline(
     new_title: &str,
     new_body: &str,
 ) -> Result<String> {
-    let content = fs::read_to_string(resolved).await?;
-    let headline_line_number = target.resolve(&content)?;
-    let target_idx = headline_line_number.saturating_sub(1);
-
-    let lines: Vec<&str> = content.split('\n').collect();
-    if target_idx >= lines.len() {
-        return Err(anyhow::anyhow!(
-            "Line {} out of bounds",
-            headline_line_number
-        ));
+    let doc = Document::read(resolved).await?;
+    let content = &doc.content;
+    let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
+    let selected = target.select(&org, content.lines().count())?;
+    let section = selected.section;
+    let headline_line_number = section.pos.line;
+    let mut headline = section.headline_symbol.clone();
+    if let Some(todo) = &section.todo_status {
+        headline.push_str(&format!(" {todo}"));
+    }
+    if let Some(priority) = &section.priority {
+        headline.push_str(&format!(" [#{priority}]"));
+    }
+    headline.push_str(&format!(" {}", new_title.trim()));
+    if !section.tags.is_empty() {
+        headline.push_str(&format!(" :{}:", section.tags.join(":")));
     }
 
-    if get_headline_level(lines[target_idx]).is_none() {
-        return Err(anyhow::anyhow!(
-            "Line {} is not a headline",
-            headline_line_number
-        ));
+    if !new_body.is_empty() {
+        headline.push('\n');
+        headline.push_str(new_body);
     }
-
-    // Parse the existing headline to keep metadata
-    let mut org_ctx = org_parser::Context::new();
-    let old_headline_text = lines[target_idx];
-    let parse_text = format!("{}\n", old_headline_text);
-
-    let mut new_headline = old_headline_text.to_string(); // fallback
-    if let Ok(org) = org_parser::parse(&mut org_ctx, &parse_text) {
-        if let Some(section) = org.sections.first() {
-            let mut rebuilt = section.headline_symbol.clone();
-            rebuilt.push(' ');
-            if let Some(todo) = &section.todo_status {
-                rebuilt.push_str(todo);
-                rebuilt.push(' ');
-            }
-            if let Some(prio) = &section.priority {
-                rebuilt.push_str(&format!("[#{}] ", prio));
-            }
-            rebuilt.push_str(new_title.trim());
-            if !section.tags.is_empty() {
-                rebuilt.push_str(&format!(" :{}:", section.tags.join(":")));
-            }
-            new_headline = rebuilt;
-        }
-    } else {
-        // Fallback if parsing fails for some reason
-        let level = get_headline_level(old_headline_text).unwrap();
-        new_headline = format!("{} {}", "*".repeat(level), new_title.trim());
-    }
-
-    let end_idx = find_next_headline(&lines, target_idx);
-
-    // Replace lines from target_idx to end_idx-1
-    let mut new_lines = Vec::new();
-    new_lines.extend_from_slice(&lines[..target_idx]);
-
-    let new_headline_owned = new_headline;
-    let new_body_owned = new_body.to_string();
-
-    new_lines.push(&new_headline_owned);
-    if !new_body_owned.is_empty() {
-        new_lines.push(&new_body_owned);
-    }
-
-    new_lines.extend_from_slice(&lines[end_idx..]);
-
-    atomic_write(resolved, &new_lines.join("\n")).await?;
+    doc.replace_lines(selected.index..selected.next, Some(&headline))
+        .await?;
 
     Ok(format!(
         "Successfully updated headline at line {}",
@@ -555,32 +243,13 @@ pub async fn do_update_headline(
 }
 
 pub async fn do_delete_headline(resolved: &Path, target: &TargetEntry) -> Result<String> {
-    let content = fs::read_to_string(resolved).await?;
-    let headline_line_number = target.resolve(&content)?;
-    let target_idx = headline_line_number.saturating_sub(1);
-
-    let lines: Vec<&str> = content.split('\n').collect();
-    if target_idx >= lines.len() {
-        return Err(anyhow::anyhow!(
-            "Line {} out of bounds",
-            headline_line_number
-        ));
-    }
-
-    if get_headline_level(lines[target_idx]).is_none() {
-        return Err(anyhow::anyhow!(
-            "Line {} is not a headline",
-            headline_line_number
-        ));
-    }
-
-    let end_idx = find_subtree_end(&lines, target_idx);
-
-    let mut new_lines = Vec::new();
-    new_lines.extend_from_slice(&lines[..target_idx]);
-    new_lines.extend_from_slice(&lines[end_idx..]);
-
-    atomic_write(resolved, &new_lines.join("\n")).await?;
+    let doc = Document::read(resolved).await?;
+    let content = &doc.content;
+    let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
+    let selected = target.select(&org, content.lines().count())?;
+    let headline_line_number = selected.section.pos.line;
+    doc.replace_lines(selected.index..selected.subtree_end, None)
+        .await?;
 
     Ok(format!(
         "Successfully deleted headline and its subtree at line {}",
@@ -741,11 +410,165 @@ body
 
     #[test]
     fn test_helpers() {
-        let lines = vec!["* H1", "body", "** H2", "*** H3", "* H4"];
-        assert_eq!(get_headline_level(lines[0]), Some(1));
-        assert_eq!(get_headline_level(lines[1]), None);
-        assert_eq!(find_subtree_end(&lines, 0), 4);
-        assert_eq!(find_subtree_end(&lines, 2), 4);
-        assert_eq!(find_next_headline(&lines, 0), 2);
+        let text = "* H1\nbody\n** H2\n*** H3\n* H4";
+        let org = org_parser::parse(&mut org_parser::Context::new(), text).unwrap();
+        let select = |line_number| {
+            TargetEntry::Line {
+                line_number,
+                expected_title: None,
+            }
+            .select(&org, 5)
+        };
+        assert!(select(2).is_err());
+        assert_eq!(select(1).unwrap().subtree_end, 4);
+        assert_eq!(select(3).unwrap().subtree_end, 4);
+        assert_eq!(select(1).unwrap().next, 2);
+    }
+}
+
+#[cfg(test)]
+mod regressions {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn line(line_number: usize) -> TargetEntry {
+        TargetEntry::Line {
+            line_number,
+            expected_title: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_preserve_both_updates_and_crlf() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("notes.org");
+        fs::write(&path, "* original\r\n").await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+        let (a, b) = tokio::join!(
+            do_append_task(&path, "one", None, None),
+            do_append_task(&path, "two", None, None)
+        );
+        a?;
+        b?;
+        let contents = fs::read_to_string(&path).await?;
+        for title in ["original", "one", "two"] {
+            assert!(contents.contains(&format!("* {title}\r\n")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn append_leaves_unreadable_text_intact() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("notes.org");
+        fs::write(&path, b"bad: \xff").await?;
+        assert!(do_append_task(&path, "new", None, None).await.is_err());
+        assert_eq!(fs::read(path).await?, b"bad: \xff");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn editing_uses_real_headlines_and_preserves_adjacent_planning() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("notes.org");
+        let original = "* 見出し\n  SCHEDULED: <2030-01-01 火> DEADLINE: <2030-02-01>\n#+BEGIN_SRC text\n* example\n#+END_SRC\n* Last\n";
+        fs::write(&path, original).await?;
+        for n in [0, 2, 4] {
+            assert!(do_delete_headline(&path, &line(n)).await.is_err());
+        }
+        assert_eq!(fs::read_to_string(&path).await?, original);
+        do_update_scheduling(&path, &line(1), "deadline", "<2030-02-02>").await?;
+        assert_eq!(
+            fs::read_to_string(&path).await?,
+            original.replace("02-01", "02-02")
+        );
+        do_delete_headline(&path, &line(6)).await?;
+        assert!(fs::read_to_string(&path).await?.ends_with("#+END_SRC\n"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reviewed_edits {
+    use super::*;
+
+    #[tokio::test]
+    async fn inserting_after_a_bare_cr_preserves_leading_blank_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("mixed.org");
+        fs::write(&file, "* First\r* Second\n").await?;
+        let first = TargetEntry::Line {
+            line_number: 1,
+            expected_title: None,
+        };
+        do_insert_content(&file, &first, "\n本文").await?;
+        assert_eq!(
+            fs::read_to_string(file).await?,
+            "* First\r\r本文\r* Second\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn editing_preserves_mixed_line_endings_outside_the_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("mixed.org");
+        fs::write(&file, "* First\r\n* Second\n* Third\r").await?;
+        let target = TargetEntry::Line {
+            line_number: 2,
+            expected_title: None,
+        };
+        do_update_todo_status(&file, &target, "DONE").await?;
+        assert_eq!(
+            fs::read_to_string(file).await?,
+            "* First\r\n* DONE Second\n* Third\r"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cr_only_file_targets_the_correct_physical_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("old.org");
+        fs::write(&file, "* First\r* Second\r").await?;
+        let target = TargetEntry::Path {
+            path: vec!["Second".into()],
+        };
+        do_update_todo_status(&file, &target, "DONE").await?;
+        assert_eq!(fs::read_to_string(file).await?, "* First\r* DONE Second\r");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clearing_status_keeps_empty_heading_and_deletion_stops_after_empty_block() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("test.org");
+        let target = TargetEntry::Line {
+            line_number: 2,
+            expected_title: None,
+        };
+        fs::write(&file, "# preamble\n* TODO\n#+BEGIN_SRC text\n#+END_SRC\n* Other\n#+BEGIN_SRC\nbody\n#+END_SRC\n").await?;
+        do_update_todo_status(&file, &target, "").await?;
+        assert!(
+            fs::read_to_string(&file)
+                .await?
+                .starts_with("# preamble\n* \n")
+        );
+        do_delete_headline(&file, &target).await?;
+        assert_eq!(
+            fs::read_to_string(file).await?,
+            "# preamble\n* Other\n#+BEGIN_SRC\nbody\n#+END_SRC\n"
+        );
+        Ok(())
     }
 }

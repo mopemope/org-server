@@ -230,6 +230,48 @@ impl Display for TableDisplay<'_> {
     }
 }
 
+struct CodeDisplay<'a>(&'a parser::CodeBlock);
+
+impl std::fmt::Display for CodeDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "#+BEGIN_SRC")?;
+        if !self.0.language.is_empty() {
+            write!(f, " {}", self.0.language)?;
+        }
+        writeln!(f)?;
+        if !self.0.body.is_empty() {
+            writeln!(f, "{}", self.0.body)?;
+        }
+        write!(f, "#+END_SRC")
+    }
+}
+
+impl Display for CodeDisplay<'_> {
+    fn line(&self) -> usize {
+        self.0.pos.line
+    }
+}
+
+fn write_contents(
+    f: &mut std::fmt::Formatter,
+    mut contents: Vec<Box<dyn Display + '_>>,
+    mut line: usize,
+) -> std::fmt::Result {
+    contents.sort_by_key(|c| c.line());
+    for element in contents {
+        while line < element.line() {
+            writeln!(f)?;
+            line += 1;
+        }
+        let text = element.to_string();
+        for part in text.strip_suffix('\n').unwrap_or(&text).split('\n') {
+            writeln!(f, "{part}")?;
+            line = line.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
 pub struct SectionDisplay<'a> {
     pub inner: &'a parser::Section,
 }
@@ -259,11 +301,14 @@ impl std::fmt::Display for SectionDisplay<'_> {
         for table in &self.inner.tables {
             contents.push(Box::new(table.display()));
         }
+
+        for block in &self.inner.code_blocks {
+            contents.push(Box::new(CodeDisplay(block)));
+        }
+
         for sec in &self.inner.sections {
             contents.push(Box::new(sec.display()));
         }
-
-        contents.sort_by_key(|a| a.line());
 
         // headline: symbol + TODO + priority + title + tags
         write!(f, "{}", self.inner.headline_symbol)?;
@@ -279,43 +324,7 @@ impl std::fmt::Display for SectionDisplay<'_> {
         }
         writeln!(f)?;
 
-        let mut line = self.line() + 1;
-        for c in contents {
-            let start = c.line();
-
-            if line == start {
-                let buf = c.to_string();
-                for s in buf.split('\n') {
-                    writeln!(f, "{s}")?;
-                    line += 1;
-                }
-            } else {
-                while line != start {
-                    writeln!(f)?;
-                    line += 1;
-                }
-                let buf = c.to_string();
-                for s in buf.split('\n') {
-                    writeln!(f, "{s}")?;
-                    line += 1;
-                }
-            }
-        }
-
-        // code_blocks don't have a Display trait impl, output directly
-        for cb in &self.inner.code_blocks {
-            if cb.language.is_empty() {
-                writeln!(f, "#+BEGIN_SRC")?;
-            } else {
-                writeln!(f, "#+BEGIN_SRC {}", cb.language)?;
-            }
-            if !cb.body.is_empty() {
-                writeln!(f, "{}", cb.body)?;
-            }
-            writeln!(f, "#+END_SRC")?;
-        }
-
-        Ok(())
+        write_contents(f, contents, self.line().saturating_add(1))
     }
 }
 
@@ -342,34 +351,16 @@ impl std::fmt::Display for OrgDisplay<'_> {
         for drawer in &self.inner.drawers {
             contents.push(Box::new(drawer.display()));
         }
+        for row in &self.inner.contents {
+            contents.push(Box::new(row.display()));
+        }
+        for stamp in &self.inner.scheduling {
+            contents.push(Box::new(stamp.display()));
+        }
         for sec in &self.inner.sections {
             contents.push(Box::new(sec.display()));
         }
-        contents.sort_by_key(|a| a.line());
-
-        let mut line = 1;
-        for c in contents {
-            let start = c.line();
-            if line == start {
-                let buf = c.to_string();
-                for s in buf.split('\n') {
-                    writeln!(f, "{s}")?;
-                    line += 1;
-                }
-            } else {
-                while line != start {
-                    writeln!(f)?;
-                    line += 1;
-                }
-                let buf = c.to_string();
-                for s in buf.split('\n') {
-                    writeln!(f, "{s}")?;
-                    line += 1;
-                }
-            }
-        }
-
-        Ok(())
+        write_contents(f, contents, 1)
     }
 }
 
