@@ -28,6 +28,8 @@ pub struct Org {
     pub filename: Option<String>,
     pub id: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contents: Vec<Row>,
     pub drawers: Vec<Drawer>,
     pub properties: Vec<Properties>,
     pub keywords: Vec<Keyword>,
@@ -42,6 +44,7 @@ impl Org {
             filename: None,
             id: None,
             title: None,
+            contents: Vec::new(),
             drawers: Vec::new(),
             properties: Vec::new(),
             keywords: Vec::new(),
@@ -743,66 +746,32 @@ fn headline_level(section: &Section) -> usize {
     level.max(1)
 }
 
-fn flatten_sections(sections: Vec<Section>, out: &mut Vec<Section>) {
-    for mut section in sections {
-        let nested = std::mem::take(&mut section.sections);
-        out.push(section);
-        flatten_sections(nested, out);
-    }
-}
-
-fn get_section_mut_by_path<'a>(
-    sections: &'a mut [Section],
-    path: &[usize],
-) -> Option<&'a mut Section> {
-    let (&first, rest) = path.split_first()?;
-    let mut current = sections.get_mut(first)?;
-    for &idx in rest {
-        current = current.sections.get_mut(idx)?;
-    }
-    Some(current)
-}
-
 fn rebuild_section_hierarchy(sections: Vec<Section>) -> Vec<Section> {
-    let mut flat_sections = Vec::new();
-    flatten_sections(sections, &mut flat_sections);
-    if flat_sections.is_empty() {
-        return flat_sections;
-    }
-
     let mut roots = Vec::new();
-    // Path to the most recently inserted section.
-    // Example: [0, 2] -> roots[0].sections[2]
-    let mut path_stack: Vec<usize> = Vec::new();
-
-    for mut section in flat_sections {
-        section.sections.clear();
-
-        let level = headline_level(&section);
-        // Org allows jumping levels; clamp so we always attach to the nearest parent.
-        let target_depth = level.min(path_stack.len() + 1);
-        while path_stack.len() >= target_depth {
-            path_stack.pop();
+    let mut pending: Vec<Section> = Vec::new();
+    // Finish children before their parent. Actual star counts matter when levels are skipped.
+    for section in sections {
+        while pending
+            .last()
+            .is_some_and(|parent| headline_level(parent) >= headline_level(&section))
+        {
+            finish_section(&mut pending, &mut roots);
         }
-
-        if path_stack.is_empty() {
-            roots.push(section);
-            path_stack.push(roots.len() - 1);
-            continue;
-        }
-
-        if let Some(parent) = get_section_mut_by_path(&mut roots, &path_stack) {
-            parent.sections.push(section);
-            path_stack.push(parent.sections.len() - 1);
-        } else {
-            // Fallback to root if internal path state becomes invalid.
-            roots.push(section);
-            path_stack.clear();
-            path_stack.push(roots.len() - 1);
-        }
+        pending.push(section);
     }
-
+    while !pending.is_empty() {
+        finish_section(&mut pending, &mut roots);
+    }
     roots
+}
+
+fn finish_section(pending: &mut Vec<Section>, roots: &mut Vec<Section>) {
+    let section = pending.pop().expect("an open section");
+    if let Some(parent) = pending.last_mut() {
+        parent.sections.push(section);
+    } else {
+        roots.push(section);
+    }
 }
 
 /// Parse org-mode content into an Org structure
@@ -812,10 +781,32 @@ fn rebuild_section_hierarchy(sections: Vec<Section>) -> Vec<Section> {
 /// Returns an error if the content cannot be parsed according to org-mode syntax rules
 pub fn parse(ctx: &mut Context, content: &str) -> Result<Org> {
     let mut org = Org::default();
+    // Pest counts LF when reporting source positions; Org also permits a lone CR.
+    let normalized;
+    let content = if content
+        .match_indices('\r')
+        .any(|(i, _)| content.as_bytes().get(i + 1) != Some(&b'\n'))
+    {
+        normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        content
+    };
     let mut pairs = OrgParser::parse(Rule::org, content)?;
     if let Some(pair) = pairs.next() {
         for pair in pair.into_inner() {
             match pair.as_rule() {
+                Rule::preamble_text | Rule::preamble_block => {
+                    let (line, col) = pair.line_col();
+                    let pos = Pos::new(col, line);
+                    org.contents.push(Row {
+                        pos: pos.clone(),
+                        contents: vec![Content::Text(
+                            pos,
+                            pair.as_str().trim_end_matches(['\r', '\n']).to_owned(),
+                        )],
+                    });
+                }
                 Rule::properties => {
                     let props = parse_properties(ctx, pair);
                     for prop in &props.children {

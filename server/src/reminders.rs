@@ -1,97 +1,9 @@
-use crate::{config::Config, notification, parse::parse_org_file};
-use anyhow::Result;
-use chrono::Local;
+use crate::notification;
+use jiff::ZonedDateTime;
 use org_parser::{Org, Reminder};
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, time::Duration};
 use tokio::{sync::mpsc, task, time};
-use tracing::{debug, error, warn};
-use walkdir::WalkDir;
-
-async fn scan_reminders(path: &str, tx: mpsc::Sender<Org>) -> Result<()> {
-    let now = Instant::now();
-    let mut n = 0;
-    let mut errors = 0;
-
-    debug!("Starting scan of path: {}", path);
-
-    for entry in WalkDir::new(path)
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-    {
-        let path = entry.path().to_owned();
-        if let Some(ext) = path.extension()
-            && ext == "org"
-        {
-            match parse_org_file(&path).await {
-                Ok(org) => {
-                    if let Err(err) = tx.send(org).await {
-                        error!(
-                            "Failed to send parsed org data for file {}: {:?}",
-                            path.display(),
-                            err
-                        );
-                        // チャンネルが閉じられている場合は処理を中断
-                        break;
-                    } else {
-                        n += 1;
-                        //debug!("Successfully processed file: {}", path.display());
-                    }
-                }
-                Err(err) => {
-                    error!("Failed to parse org file {}: {:?}", path.display(), err);
-                    errors += 1;
-                }
-            }
-        }
-    }
-
-    if errors > 0 {
-        warn!(
-            "Scan completed with {} errors out of {} total org files",
-            errors,
-            n + errors
-        );
-    } else {
-        debug!(
-            "Scan completed successfully: {} org files processed in {:?}",
-            n,
-            now.elapsed()
-        );
-    }
-
-    Ok(())
-}
-
-pub fn scan(config: &Config, tx: &mpsc::Sender<Org>) {
-    let mut handles = Vec::new();
-
-    for p in &config.org_path {
-        let p = p.clone();
-        let tx = tx.clone();
-        let handle = task::spawn(async move {
-            if let Err(err) = scan_reminders(&p, tx).await {
-                error!("Scan task failed for path {}: {:?}", p, err);
-            }
-        });
-        handles.push(handle);
-    }
-
-    debug!("Spawned {} scan tasks for org paths", handles.len());
-
-    // バックグラウンドでタスクの完了を待つ
-    task::spawn(async move {
-        for (i, handle) in handles.into_iter().enumerate() {
-            match handle.await {
-                Ok(()) => debug!("Scan task {} completed successfully", i + 1),
-                Err(err) => error!("Scan task {} join error: {:?}", i + 1, err),
-            }
-        }
-        debug!("All scan tasks completed");
-    });
-}
+use tracing::{debug, warn};
 
 /// 期限切れリマインダーをフィルタリングする関数（テスト用）
 #[cfg(test)]
@@ -112,19 +24,18 @@ pub fn start_check(mut rx: mpsc::Receiver<Org>) {
             tokio::select! {
                 _ = interval.tick() => {
                     // debug!("start check");
-                    let now = Local::now().naive_local();
+                    let now = ZonedDateTime::now().datetime();
                     let mut temp = vec![];
                     let mut expired_reminders = vec![];
 
                     for val in &reminders {
-                        if now > val.datetime {
-                            // notify
-                            let _ = notification::notify("Emacs Org Reminder", &val.title);
-                            debug!("notify : {:?}", val);
-                            temp.push(val.clone());  // remove entry
-                        } else if val.is_expired() {
-                            // 期限切れリマインダーを削除対象に追加
+                        if val.is_expired() {
                             expired_reminders.push(val.clone());
+                        } else if now >= val.datetime {
+                            if let Err(e) = notification::notify("Emacs Org Reminder", &val.title).await {
+                                warn!(%e, "Failed to send reminder");
+                            }
+                            temp.push(val.clone());
                         }
                     }
 
@@ -161,7 +72,7 @@ pub fn start_check(mut rx: mpsc::Receiver<Org>) {
 
                             let res = org.get_reminders();
                             if !res.is_empty() {
-                                let now = Local::now().naive_local();
+                                let now = ZonedDateTime::now().datetime();
                                 for mut r in res {
                                     r.filename = org.filename.clone();
 
@@ -201,7 +112,7 @@ pub fn start_check(mut rx: mpsc::Receiver<Org>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Local;
+    use jiff::ZonedDateTime;
     use org_parser::{Pos, Reminder, Scheduling};
     use std::time::Duration;
 
@@ -216,7 +127,7 @@ mod tests {
         // 過去のSCHEDULED（期限切れ）
         let expired_scheduled = Reminder {
             title: "期限切れスケジュール".to_string(),
-            datetime: Local::now().naive_local() - Duration::from_secs(3600), // 1時間前
+            datetime: ZonedDateTime::now().datetime() - Duration::from_secs(3600), // 1時間前
             scheduling: Scheduling::Scheduled(
                 Pos::new(0, 0),
                 "期限切れスケジュール".to_string(),
@@ -228,7 +139,7 @@ mod tests {
         // 過去のDEADLINE（期限切れ）
         let expired_deadline = Reminder {
             title: "期限切れ締切".to_string(),
-            datetime: Local::now().naive_local() - Duration::from_secs(3600), // 1時間前
+            datetime: ZonedDateTime::now().datetime() - Duration::from_secs(3600), // 1時間前
             scheduling: Scheduling::Deadline(
                 Pos::new(0, 0),
                 "期限切れ締切".to_string(),
@@ -240,7 +151,7 @@ mod tests {
         // 未来のSCHEDULED（有効）
         let valid_scheduled = Reminder {
             title: "有効なスケジュール".to_string(),
-            datetime: Local::now().naive_local() + Duration::from_secs(3600), // 1時間後
+            datetime: ZonedDateTime::now().datetime() + Duration::from_secs(3600), // 1時間後
             scheduling: Scheduling::Scheduled(
                 Pos::new(0, 0),
                 "有効なスケジュール".to_string(),
@@ -252,7 +163,7 @@ mod tests {
         // 未来のDEADLINE（有効）
         let valid_deadline = Reminder {
             title: "有効な締切".to_string(),
-            datetime: Local::now().naive_local() + Duration::from_secs(3600), // 1時間後
+            datetime: ZonedDateTime::now().datetime() + Duration::from_secs(3600), // 1時間後
             scheduling: Scheduling::Deadline(
                 Pos::new(0, 0),
                 "有効な締切".to_string(),
@@ -294,7 +205,7 @@ mod tests {
         let expired_reminders = vec![
             Reminder {
                 title: "期限切れ1".to_string(),
-                datetime: Local::now().naive_local() - Duration::from_secs(3600),
+                datetime: ZonedDateTime::now().datetime() - Duration::from_secs(3600),
                 scheduling: Scheduling::Scheduled(
                     Pos::new(0, 0),
                     "期限切れ1".to_string(),
@@ -304,7 +215,7 @@ mod tests {
             },
             Reminder {
                 title: "期限切れ2".to_string(),
-                datetime: Local::now().naive_local() - Duration::from_secs(7200),
+                datetime: ZonedDateTime::now().datetime() - Duration::from_secs(7200),
                 scheduling: Scheduling::Deadline(
                     Pos::new(0, 0),
                     "期限切れ2".to_string(),
@@ -328,7 +239,7 @@ mod tests {
         let valid_reminders = vec![
             Reminder {
                 title: "有効1".to_string(),
-                datetime: Local::now().naive_local() + Duration::from_secs(3600),
+                datetime: ZonedDateTime::now().datetime() + Duration::from_secs(3600),
                 scheduling: Scheduling::Scheduled(
                     Pos::new(0, 0),
                     "有効1".to_string(),
@@ -338,7 +249,7 @@ mod tests {
             },
             Reminder {
                 title: "有効2".to_string(),
-                datetime: Local::now().naive_local() + Duration::from_secs(7200),
+                datetime: ZonedDateTime::now().datetime() + Duration::from_secs(7200),
                 scheduling: Scheduling::Deadline(
                     Pos::new(0, 0),
                     "有効2".to_string(),

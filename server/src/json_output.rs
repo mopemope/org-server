@@ -87,6 +87,12 @@ pub fn parse_and_output_json<P: AsRef<Path>, Q: AsRef<Path>>(
     // 出力先に応じて書き込み
     if let Some(output_path) = output_path {
         let output_path = output_path.as_ref();
+        if output_path.try_exists()? && same_file::is_same_file(file_path, output_path)? {
+            anyhow::bail!(
+                "Output would overwrite the input Org file: {}",
+                file_path.display()
+            );
+        }
         write_to_file(output_path, &json_output)
             .with_context(|| format!("Failed to write to file: {}", output_path.display()))?;
         info!("JSON output written to: {}", output_path.display());

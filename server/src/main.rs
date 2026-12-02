@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::Parser;
-use org_parser::Org;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -63,25 +62,16 @@ async fn main() -> Result<()> {
 
             let file_resolver = Arc::new(file_resolver::FileResolver::new(&server_config));
 
-            let mut senders: Vec<mpsc::Sender<Org>> = Vec::new();
-
-            // reminder
-            check_reminder(&server_config, &mut senders);
-
-            // mcp cache integration
-            let (mcp_tx, mcp_rx) = mpsc::channel(1024);
-            senders.push(mcp_tx.clone());
-            // perform an initial scan to populate the MCP cache before the server starts
-            reminders::scan(&server_config, &mcp_tx);
-
-            watcher::watch_files(&server_config, senders);
+            let (tx, rx) = mpsc::channel(1024);
+            reminders::start_check(rx);
+            let cache = watcher::watch_files(&server_config, tx).await?;
 
             let _mcp_handle = start_mcp_server(
                 &server_config.mcp_host,
                 server_config.mcp_port,
                 Arc::clone(&file_resolver),
                 &server_config,
-                mcp_rx,
+                cache,
             )
             .await?;
 
@@ -96,20 +86,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn check_reminder(config: &config::Config, senders: &mut Vec<mpsc::Sender<Org>>) {
-    let (tx, rx) = mpsc::channel(1024);
-    senders.push(tx.clone());
-    // start reminder checker
-    reminders::start_check(rx);
-    reminders::scan(config, &tx);
-}
-
 fn init_tracing() {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "org_server=debug".into()),
         )
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 }

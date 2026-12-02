@@ -109,8 +109,8 @@ pub async fn run_server(
     let max_attempts = 10;
 
     for attempt in 0..max_attempts {
-        let addr = format!("{}:{}", host, current_port);
-        match tokio::net::TcpListener::bind(&addr).await {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        match tokio::net::TcpListener::bind((host, current_port)).await {
             Ok(listener) => {
                 if current_port != port {
                     warn!(
@@ -118,7 +118,7 @@ pub async fn run_server(
                         port, current_port
                     );
                 }
-                info!("Server starting on {}", addr);
+                info!("Server starting on {}", listener.local_addr()?);
                 info!("API endpoints:");
                 info!("  GET /api/orgs/{{filepath}} - Get org file as JSON");
                 info!("  GET /health - Health check");
@@ -131,7 +131,10 @@ pub async fn run_server(
                 return Ok(());
             }
             Err(err) => {
-                if attempt == max_attempts - 1 {
+                if err.kind() != std::io::ErrorKind::AddrInUse
+                    || attempt == max_attempts - 1
+                    || current_port == u16::MAX
+                {
                     return Err(err.into());
                 }
                 warn!(
@@ -422,6 +425,8 @@ mod tests {
             server_host: "127.0.0.1".to_string(),
             mcp_host: "127.0.0.1".to_string(),
             mcp_port: 3001,
+            mcp_allowed_hosts: vec![],
+            mcp_allowed_origins: vec![],
         }
     }
 
