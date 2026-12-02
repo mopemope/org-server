@@ -34,8 +34,12 @@ pub fn parse_config(path: &Path) -> Result<Config> {
 }
 
 fn expand_org_path(path: &str) -> Result<String> {
-    let expanded =
-        shellexpand::full(path).with_context(|| format!("failed to expand org_path '{path}'"))?;
+    let expanded = shellexpand::full_with_context(
+        path,
+        || std::env::home_dir()?.into_os_string().into_string().ok(),
+        |name| std::env::var(name).map(Some),
+    )
+    .with_context(|| format!("failed to expand org_path '{path}'"))?;
     let absolute = std::path::absolute(expanded.as_ref())?;
     Ok(absolute
         .canonicalize()
@@ -110,6 +114,18 @@ mod tests {
         let home =
             std::env::home_dir().ok_or_else(|| anyhow::anyhow!("home dir is unavailable"))?;
         assert_eq!(config.org_path[0], home.join("org").display().to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn expanding_org_paths_supports_defaults_and_reports_unknown_variables() -> Result<()> {
+        let variable = format!("ORG_SERVER_TEST_UNSET_{}", std::process::id());
+        assert!(std::env::var_os(&variable).is_none());
+        assert_eq!(
+            expand_org_path(&format!("${{{variable}:-./org}}"))?,
+            expand_org_path("./org")?
+        );
+        assert!(expand_org_path(&format!("${variable}/org")).is_err());
         Ok(())
     }
 
