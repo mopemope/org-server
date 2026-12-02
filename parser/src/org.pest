@@ -20,10 +20,6 @@ scheduled  = { ^"SCHEDULED:" ~ sp* ~ (active_time_quoted) }
 deadline   = { ^"DEADLINE:" ~ sp* ~ (active_time_quoted) }
 scheduling = { sp* ~ (scheduled | deadline) ~ (sp+ ~ (scheduled | deadline))* }
 
-// CLOSED may precede the heading property drawer even though it is not a reminder.
-planning_item = _{ scheduled | deadline | ^"CLOSED:" ~ sp* ~ inactive_time_quoted }
-planning_line = { SOI ~ sp* ~ planning_item ~ (sp+ ~ planning_item)* ~ sp* ~ EOI }
-
 drawer_sep     = _{ ":" }
 property_start = _{ drawer_sep ~ ^"PROPERTIES" ~ drawer_sep }
 property_end   = _{ drawer_sep ~ ^"END" ~ drawer_sep }

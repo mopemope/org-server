@@ -632,7 +632,12 @@ fn is_heading_drawer(heading: usize, drawer: usize, section: &str) -> bool {
             && section
                 .lines()
                 .nth(1)
-                .is_some_and(|line| OrgParser::parse(Rule::planning_line, line).is_ok()))
+                .and_then(|line| line.trim_start_matches([' ', '\t']).split_once(':'))
+                .is_some_and(|(key, _)| {
+                    ["SCHEDULED", "DEADLINE", "CLOSED"]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                }))
 }
 
 #[allow(clippy::too_many_lines)]

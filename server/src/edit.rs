@@ -506,7 +506,7 @@ mod reviewed_edits {
     async fn ambiguous_ids_and_heading_paths_leave_the_file_untouched() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("duplicate.org");
-        let input = "* Project\n** Task\nCLOSED: [2026-12-01 Tue] SCHEDULED: <2026-12-02 Wed>\n  :PROPERTIES:\n  :EMPTY:\n  :ID: duplicate  \n  :END:\nbody\n  :PROPERTIES:\n  :ID: example\n  :END:\n** Task\n:PROPERTIES:\n:ID: duplicate\n:END:\n";
+        let input = "* Project\n** Task\n  DEADLINE: <2026-12-01 Tue>--<2026-12-02 Wed>\n  :PROPERTIES:\n  :EMPTY:\n  :ID: duplicate  \n  :END:\nbody\n  :PROPERTIES:\n  :ID: example\n  :END:\n** Task\n:PROPERTIES:\n:ID: duplicate\n:END:\n";
         fs::write(&file, input).await?;
         for target in [
             TargetEntry::Id {
