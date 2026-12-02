@@ -1,4 +1,5 @@
 mod display;
+mod inline;
 mod json_conversion;
 
 mod parser;

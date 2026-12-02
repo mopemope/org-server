@@ -265,9 +265,7 @@ async fn update_todo_status(
             success: true,
             message: msg,
         })),
-        Err(e) => Err(ApiError::Internal {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -292,9 +290,7 @@ async fn append_task(
             success: true,
             message: msg,
         })),
-        Err(e) => Err(ApiError::Internal {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -319,9 +315,7 @@ async fn update_scheduling(
             success: true,
             message: msg,
         })),
-        Err(e) => Err(ApiError::Internal {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -339,9 +333,7 @@ async fn insert_content_handler(
             success: true,
             message: msg,
         })),
-        Err(e) => Err(ApiError::Internal {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -366,9 +358,7 @@ async fn update_headline_handler(
             success: true,
             message: msg,
         })),
-        Err(e) => Err(ApiError::Internal {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -386,9 +376,7 @@ async fn delete_headline_handler(
             success: true,
             message: msg,
         })),
-        Err(e) => Err(ApiError::Internal {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -627,6 +615,80 @@ This is a subsection.
             max_depth: 101,
         };
         assert!(validate_query_parameters(&query).is_err());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_files_and_targets_cannot_change_a_headline() -> Result<()> {
+        let first = TempDir::new()?;
+        let second = TempDir::new()?;
+        let input = "* TODO Task\n* TODO Task\n";
+        for root in [&first, &second] {
+            fs::write(root.path().join("shared.org"), input).await?;
+        }
+        fs::write(first.path().join("unique.org"), input).await?;
+        let roots = [&first, &second].map(|dir| dir.path().display().to_string());
+        let app = create_test_app(create_test_config(roots.into())).await;
+        for (file, target, status, error_code) in [
+            (
+                "shared.org",
+                serde_json::json!({"line_number": 1}),
+                StatusCode::CONFLICT,
+                Some("AMBIGUOUS_FILE"),
+            ),
+            (
+                "unique.org",
+                serde_json::json!({"path": ["Task"]}),
+                StatusCode::CONFLICT,
+                Some("AMBIGUOUS_TARGET"),
+            ),
+            (
+                "unique.org",
+                serde_json::json!({"line_number": 2, "expected_title":"Other"}),
+                StatusCode::BAD_REQUEST,
+                Some("INVALID_TARGET"),
+            ),
+            (
+                "unique.org",
+                serde_json::json!({"path": ["Task"], "line_number": 2}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+            ),
+            (
+                "unique.org",
+                serde_json::json!({"line_number": 2, "expected_titel": "Other"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/edit/todo/{file}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"target": target, "new_status": "DONE"}).to_string(),
+                        ))?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            if let Some(code) = error_code {
+                let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body)?["error"],
+                    code
+                );
+            }
+        }
+        for path in [
+            first.path().join("shared.org"),
+            second.path().join("shared.org"),
+            first.path().join("unique.org"),
+        ] {
+            assert_eq!(fs::read_to_string(path).await?, input);
+        }
+        Ok(())
     }
 
     #[tokio::test]

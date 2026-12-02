@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{error, warn};
 
-use crate::file_resolver::FileResolverError;
+use crate::{edit::TargetError, file_resolver::FileResolverError};
 
 /// API エラーレスポンス
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,6 +28,9 @@ pub enum ApiError {
         #[from]
         source: FileResolverError,
     },
+
+    #[error("{0}")]
+    EditTarget(TargetError),
 
     #[error("JSON conversion error: {source}")]
     JsonConversion {
@@ -55,6 +58,7 @@ impl ApiError {
     /// エラーの詳細情報を取得
     pub fn details(&self) -> Option<String> {
         match self {
+            ApiError::EditTarget(error) => Some(error.to_string()),
             ApiError::FileResolver { source } => Some(format!("File resolver: {}", source)),
             ApiError::JsonConversion { source } => Some(format!("JSON conversion: {}", source)),
             ApiError::FileParsing { message } => Some(message.clone()),
@@ -71,6 +75,7 @@ impl ApiError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             ApiError::FileResolver { source } => match source {
+                FileResolverError::AmbiguousPath { .. } => StatusCode::CONFLICT,
                 FileResolverError::FileNotFound { .. } => StatusCode::NOT_FOUND,
                 FileResolverError::InvalidPath { .. }
                 | FileResolverError::InvalidFileExtension
@@ -78,6 +83,8 @@ impl ApiError {
                 | FileResolverError::AbsolutePathNotAllowed => StatusCode::BAD_REQUEST,
                 FileResolverError::IoError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             },
+            ApiError::EditTarget(TargetError::Ambiguous(_)) => StatusCode::CONFLICT,
+            ApiError::EditTarget(TargetError::Invalid(_)) => StatusCode::BAD_REQUEST,
             ApiError::JsonConversion { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::FileParsing { .. } => StatusCode::BAD_REQUEST,
             ApiError::InvalidQueryParameter { .. } => StatusCode::BAD_REQUEST,
@@ -90,6 +97,7 @@ impl ApiError {
     pub fn error_code(&self) -> &'static str {
         match self {
             ApiError::FileResolver { source } => match source {
+                FileResolverError::AmbiguousPath { .. } => "AMBIGUOUS_FILE",
                 FileResolverError::FileNotFound { .. } => "FILE_NOT_FOUND",
                 FileResolverError::InvalidPath { .. } => "INVALID_PATH",
                 FileResolverError::InvalidFileExtension => "INVALID_FILE_EXTENSION",
@@ -97,6 +105,8 @@ impl ApiError {
                 FileResolverError::AbsolutePathNotAllowed => "ABSOLUTE_PATH_NOT_ALLOWED",
                 FileResolverError::IoError { .. } => "IO_ERROR",
             },
+            ApiError::EditTarget(TargetError::Ambiguous(_)) => "AMBIGUOUS_TARGET",
+            ApiError::EditTarget(TargetError::Invalid(_)) => "INVALID_TARGET",
             ApiError::JsonConversion { .. } => "JSON_CONVERSION_ERROR",
             ApiError::FileParsing { .. } => "FILE_PARSING_ERROR",
             ApiError::InvalidQueryParameter { .. } => "INVALID_QUERY_PARAMETER",
@@ -138,8 +148,11 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// 便利な変換関数
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
-        ApiError::Internal {
-            message: err.to_string(),
+        match err.downcast::<TargetError>() {
+            Ok(error) => ApiError::EditTarget(error),
+            Err(error) => ApiError::Internal {
+                message: error.to_string(),
+            },
         }
     }
 }

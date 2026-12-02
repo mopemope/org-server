@@ -7,9 +7,10 @@ use tokio::fs;
 mod document;
 mod outline;
 use document::Document;
+pub use outline::TargetError;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum TargetEntry {
     Id {
         id: String,
@@ -500,6 +501,27 @@ mod regressions {
 #[cfg(test)]
 mod reviewed_edits {
     use super::*;
+
+    #[tokio::test]
+    async fn ambiguous_ids_and_heading_paths_leave_the_file_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("duplicate.org");
+        let input = "* Project\n** Task\n  DEADLINE: <2026-12-01 Tue>--<2026-12-02 Wed>\n  :PROPERTIES:\n  :EMPTY:\n  :ID: duplicate  \n  :END:\nbody\n  :PROPERTIES:\n  :ID: example\n  :END:\n** Task\n:PROPERTIES:\n:ID: duplicate\n:END:\n";
+        fs::write(&file, input).await?;
+        for target in [
+            TargetEntry::Id {
+                id: "duplicate".into(),
+            },
+            TargetEntry::Path {
+                path: vec!["Project".into(), "Task".into()],
+            },
+        ] {
+            let err = do_delete_headline(&file, &target).await.unwrap_err();
+            assert!(err.to_string().contains("ambiguous"), "{err}");
+            assert_eq!(fs::read_to_string(&file).await?, input);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn inserting_after_a_bare_cr_preserves_leading_blank_lines() -> Result<()> {

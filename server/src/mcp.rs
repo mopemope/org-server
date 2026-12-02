@@ -419,7 +419,7 @@ impl OrgMcpServer {
                 success: true,
                 message: msg,
             })),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => Err(map_edit_error(e)),
         }
     }
 
@@ -450,7 +450,7 @@ impl OrgMcpServer {
                 success: true,
                 message: msg,
             })),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => Err(map_edit_error(e)),
         }
     }
 
@@ -481,7 +481,7 @@ impl OrgMcpServer {
                 success: true,
                 message: msg,
             })),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => Err(map_edit_error(e)),
         }
     }
 
@@ -505,7 +505,7 @@ impl OrgMcpServer {
                 success: true,
                 message: msg,
             })),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => Err(map_edit_error(e)),
         }
     }
 
@@ -536,7 +536,7 @@ impl OrgMcpServer {
                 success: true,
                 message: msg,
             })),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => Err(map_edit_error(e)),
         }
     }
 
@@ -560,7 +560,7 @@ impl OrgMcpServer {
                 success: true,
                 message: msg,
             })),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => Err(map_edit_error(e)),
         }
     }
 }
@@ -748,8 +748,17 @@ pub struct WriteResponse {
     pub message: String,
 }
 
+fn map_edit_error(err: anyhow::Error) -> McpError {
+    if err.is::<crate::edit::TargetError>() {
+        McpError::invalid_params(err.to_string(), None)
+    } else {
+        McpError::internal_error(err.to_string(), None)
+    }
+}
+
 fn map_resolver_error(err: FileResolverError) -> McpError {
     match err {
+        FileResolverError::AmbiguousPath { .. } => McpError::invalid_params(err.to_string(), None),
         FileResolverError::InvalidPath { message } => McpError::invalid_params(message, None),
         FileResolverError::FileNotFound { filepath } => {
             McpError::invalid_params(format!("Org file not found: {}", filepath), None)

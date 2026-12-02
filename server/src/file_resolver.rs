@@ -10,6 +10,9 @@ pub enum FileResolverError {
     #[error("Invalid file path: {message}")]
     InvalidPath { message: String },
 
+    #[error("File path is ambiguous across org_path roots: {filepath}")]
+    AmbiguousPath { filepath: String },
+
     #[error("File not found: {filepath}")]
     FileNotFound { filepath: String },
 
@@ -104,55 +107,41 @@ impl FileResolver {
 
         debug!("Resolving file: {}", normalized_path.display());
 
-        // 各ベースパスで順次検索
-        for (i, base_path) in self.base_paths.iter().enumerate() {
-            let full_path = base_path.join(&normalized_path);
-            debug!("Checking path {}: {}", i + 1, full_path.display());
-
-            // ファイルの存在確認
-            if tokio::fs::metadata(&full_path)
-                .await
-                .is_ok_and(|m| m.is_file())
-            {
-                // セキュリティチェック: ベースパス外へのアクセス防止
-                let canonical_base = tokio::fs::canonicalize(base_path).await.map_err(|e| {
-                    warn!(
-                        "Failed to canonicalize base path {}: {}",
-                        base_path.display(),
-                        e
-                    );
-                    FileResolverError::IoError { source: e }
-                })?;
-
-                let canonical_full = tokio::fs::canonicalize(&full_path).await.map_err(|e| {
-                    warn!(
-                        "Failed to canonicalize full path {}: {}",
-                        full_path.display(),
-                        e
-                    );
-                    FileResolverError::IoError { source: e }
-                })?;
-
-                if !canonical_full.starts_with(&canonical_base) {
-                    warn!(
-                        "Security violation: resolved path {} is outside base path {}",
-                        canonical_full.display(),
-                        canonical_base.display()
-                    );
+        let mut found = None;
+        for base in &self.base_paths {
+            let candidate = base.join(&normalized_path);
+            match tokio::fs::metadata(&candidate).await {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     continue;
                 }
-
-                debug!("File found: {}", full_path.display());
-                return Ok(canonical_full);
+                Err(err) => return Err(err.into()),
             }
+            let canonical = tokio::fs::canonicalize(&candidate).await?;
+            if !canonical.starts_with(tokio::fs::canonicalize(base).await?) {
+                continue;
+            }
+            if canonical.extension().and_then(|ext| ext.to_str()) != Some("org") {
+                return Err(FileResolverError::InvalidFileExtension);
+            }
+            if found
+                .as_ref()
+                .is_some_and(|previous| previous != &canonical)
+            {
+                return Err(FileResolverError::AmbiguousPath {
+                    filepath: filepath.to_owned(),
+                });
+            }
+            found = Some(canonical);
         }
-
-        warn!(
-            "File not found in any base path: {}",
-            normalized_path.display()
-        );
-        Err(FileResolverError::FileNotFound {
-            filepath: filepath.to_string(),
+        found.ok_or_else(|| FileResolverError::FileNotFound {
+            filepath: filepath.to_owned(),
         })
     }
 }
@@ -251,6 +240,36 @@ mod tests {
         let resolved = resolver.resolve_file("test.org").await?;
         assert_eq!(resolved, test_file_path);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeating_one_root_resolves_the_same_file() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("tasks.org");
+        fs::write(&path, "* Example").await?;
+        let root = dir.path().display().to_string();
+        let resolver = FileResolver::new(&create_test_config(vec![root.clone(), root]));
+        assert_eq!(
+            resolver.resolve_file("tasks.org").await?,
+            path.canonicalize()?
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn org_alias_must_resolve_to_an_org_file() -> Result<()> {
+        let dir = TempDir::new()?;
+        let original = dir.path().join("notes.txt");
+        fs::write(&original, "Notes").await?;
+        std::os::unix::fs::symlink(&original, dir.path().join("notes.org"))?;
+        let resolver =
+            FileResolver::new(&create_test_config(vec![dir.path().display().to_string()]));
+        assert!(matches!(
+            resolver.resolve_file("notes.org").await,
+            Err(FileResolverError::InvalidFileExtension)
+        ));
         Ok(())
     }
 

@@ -15,3 +15,5 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Exercise parser benchmark fixtures
+        run: cargo test --locked -p org-parser --bench parser_bench --bench simple_bench
