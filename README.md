@@ -111,8 +111,15 @@ The server provides RESTful HTTP APIs for direct interaction.
 - `POST /api/edit/schedule/{filepath}`: Update SCHEDULED or DEADLINE timestamps
 - `POST /api/edit/append/{filepath}`: Append a new top-level task
 
-> **Note**: Both MCP write tools and HTTP Write APIs support **Hybrid Targeting**. You can safely target entries using their unique `:ID:`, their hierarchical heading path, or a combination of line number and expected title. This completely prevents accidental data corruption caused by editing the wrong line.
-> For nested paths, use URL-encoded relative paths under configured `org_path` roots (for example, `projects%2Fwork.org`).
+Each HTTP or MCP edit that selects a headline takes one `target` object. Use a persistent Org property ID (`{"id":"task-17"}`), a unique sequence of heading names (`{"path":["Projects","Release"]}`), or a one-based line number. With a line number, supply the expected title to detect edits that have moved the heading.
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/edit/todo/tasks.org \
+  -H 'Content-Type: application/json' \
+  -d '{"target":{"line_number":12,"expected_title":"Release"},"new_status":"DONE"}'
+```
+
+If a relative file path identifies different files under multiple `org_path` roots, HTTP returns `409 AMBIGUOUS_FILE`. Use a unique relative path, such as `projects%2Ftasks.org` in an HTTP URL, or give the files distinct names. A repeated ID or heading path returns `409 AMBIGUOUS_TARGET`. Use a unique ID or the current line and title to select the intended heading. A stale line or mismatched title returns `400 INVALID_TARGET`. MCP reports these selection errors as invalid parameters.
 
 ## Supported Org-mode Elements
 
@@ -125,7 +132,7 @@ The parser supports a comprehensive set of Org-mode syntax:
 
 ### Content Elements
 - **Text Content**: Plain text with formatting
-- **Hyperlinks**: `[[URL][Description]]` format
+- **Hyperlinks**: Body and preamble text support `[[target]]` and `[[target][description]]`. JSON stores the target and optional description without the surrounding delimiters.
 - **Lists**: Bullet points and checkboxes
 - **Properties**: `:PROPERTIES:` blocks with key-value pairs
 - **Drawers**: `:LOGBOOK:`, custom drawers
