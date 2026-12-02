@@ -76,14 +76,7 @@ impl Org {
 
     #[must_use]
     pub fn get_hyperlinks(&self) -> Vec<(String, Option<String>)> {
-        let mut res = vec![];
-        for sec in &self.sections {
-            let mut links = sec.get_hyperlinks();
-            if !links.is_empty() {
-                res.append(&mut links);
-            }
-        }
-        res
+        collect_hyperlinks(&self.contents, &self.sections)
     }
 
     #[must_use]
@@ -319,20 +312,31 @@ pub struct Section {
 
 impl Section {
     pub fn get_hyperlinks(&self) -> Vec<(String, Option<String>)> {
-        let mut res = vec![];
-        for row in &self.contents {
-            for content in &row.contents {
-                if let Content::Hyperlink(_, link, desc) = content {
-                    res.push((link.to_owned(), desc.clone()));
-                }
-            }
-        }
-        res
+        collect_hyperlinks(&self.contents, &self.sections)
     }
 
     pub const fn display(&self) -> display::SectionDisplay<'_> {
         display::SectionDisplay { inner: self }
     }
+}
+
+fn collect_hyperlinks(rows: &[Row], sections: &[Section]) -> Vec<(String, Option<String>)> {
+    let mut links = Vec::new();
+    let mut pending = vec![(rows, sections)];
+    while let Some((rows, children)) = pending.pop() {
+        for content in rows.iter().flat_map(|row| &row.contents) {
+            if let Content::Hyperlink(_, target, description) = content {
+                links.push((target.clone(), description.clone()));
+            }
+        }
+        pending.extend(
+            children
+                .iter()
+                .rev()
+                .map(|s| (s.contents.as_slice(), s.sections.as_slice())),
+        );
+    }
+    links
 }
 
 impl Default for Section {
@@ -621,11 +625,22 @@ fn parse_scheduling_items(pair: Pair<'_, Rule>, title: String) -> Vec<Scheduling
     schedulings
 }
 
+// Org attaches a property drawer directly to its heading, optionally after a planning line.
+fn is_heading_drawer(heading: usize, drawer: usize, section: &str) -> bool {
+    drawer == heading + 1
+        || (drawer == heading + 2
+            && section
+                .lines()
+                .nth(1)
+                .is_some_and(|line| OrgParser::parse(Rule::planning_line, line).is_ok()))
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_section(ctx: &mut Context, pair: Pair<'_, Rule>) -> Section {
     let mut section: Section = Section::default();
     let (line, col) = pair.line_col();
     section.pos = Pos::new(col, line);
+    let section_text = pair.as_str();
 
     for pair in pair.into_inner() {
         match pair.as_rule() {
@@ -662,10 +677,13 @@ fn parse_section(ctx: &mut Context, pair: Pair<'_, Rule>) -> Section {
             }
             Rule::properties => {
                 let props = parse_properties(ctx, pair);
-                for prop in &props.children {
-                    if prop.key.to_lowercase() == "id" {
-                        section.id.clone_from(&prop.value);
-                    }
+                if is_heading_drawer(line, props.pos.line, section_text)
+                    && let Some(prop) = props
+                        .children
+                        .iter()
+                        .rfind(|p| p.key.eq_ignore_ascii_case("id"))
+                {
+                    section.id = prop.value.trim_matches([' ', '\t']).to_owned();
                 }
                 section.properties.push(props);
             }
@@ -682,35 +700,10 @@ fn parse_section(ctx: &mut Context, pair: Pair<'_, Rule>) -> Section {
                 section.scheduling.extend(schedulings);
             }
             Rule::section_text_block => {
-                let mut row: Row = Row::default();
                 let (line, col) = pair.line_col();
-                row.pos = Pos::new(col, line);
-                for pair in pair.into_inner() {
-                    let (line, col) = pair.line_col();
-                    let pos = Pos::new(col, line);
-                    match pair.as_rule() {
-                        Rule::section_text => {
-                            let text = Content::Text(pos, pair.as_str().to_owned());
-                            row.contents.push(text);
-                        }
-                        Rule::section_link => {
-                            if let Some(pair) = pair.into_inner().next() {
-                                let mut pairs = pair.into_inner();
-                                if let Some(link) = pairs.next() {
-                                    let description = pairs.next().map(|p| p.as_str().to_string());
-                                    let hyperlink = Content::Hyperlink(
-                                        pos,
-                                        link.as_str().to_string(),
-                                        description,
-                                    );
-                                    row.contents.push(hyperlink);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                section.contents.push(row);
+                section
+                    .contents
+                    .push(crate::inline::parse_row(pair.as_str(), line, col));
             }
             Rule::src_block => {
                 let code_block = parse_src_block(pair);
@@ -796,7 +789,12 @@ pub fn parse(ctx: &mut Context, content: &str) -> Result<Org> {
     if let Some(pair) = pairs.next() {
         for pair in pair.into_inner() {
             match pair.as_rule() {
-                Rule::preamble_text | Rule::preamble_block => {
+                Rule::preamble_text => {
+                    let (line, col) = pair.line_col();
+                    org.contents
+                        .push(crate::inline::parse_row(pair.as_str(), line, col));
+                }
+                Rule::preamble_block => {
                     let (line, col) = pair.line_col();
                     let pos = Pos::new(col, line);
                     org.contents.push(Row {
@@ -810,8 +808,8 @@ pub fn parse(ctx: &mut Context, content: &str) -> Result<Org> {
                 Rule::properties => {
                     let props = parse_properties(ctx, pair);
                     for prop in &props.children {
-                        if prop.key.to_lowercase() == "id" {
-                            org.id = Some(prop.value.clone());
+                        if prop.key.eq_ignore_ascii_case("id") {
+                            org.id = Some(prop.value.trim_matches([' ', '\t']).to_owned());
                         }
                     }
                     org.properties.push(props);

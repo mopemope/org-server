@@ -715,7 +715,20 @@ fn convert_safe_content_to_content(safe_content: SafeContent) -> Content {
             pos,
             link,
             description,
-        } => Content::Hyperlink(pos.unwrap_or_default(), link, description),
+        } => {
+            // Older exports included the Org delimiter brackets in both fields.
+            if let Some(target) = link.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let description = description.map(|d| {
+                    d.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(&d)
+                        .to_owned()
+                });
+                Content::Hyperlink(pos.unwrap_or_default(), target.to_owned(), description)
+            } else {
+                Content::Hyperlink(pos.unwrap_or_default(), link, description)
+            }
+        }
     }
 }
 
