@@ -91,3 +91,46 @@ fn positionless_json_preserves_preamble_and_code_ownership() {
     assert!(org.to_json_with_config(&limit).is_err());
     assert!(org.section_to_json(&org.sections[0].id, &limit).is_err());
 }
+
+#[test]
+fn mixed_planning_round_trips_on_one_line_with_the_drawer_attached() {
+    let input = "* Task\nCLOSED: [2025-01-01] SCHEDULED: <2099-01-01>--<2099-01-02> DEADLINE: <2099-01-03>\n:PROPERTIES:\n:ID: task\n:END:\n";
+    let org = parse(&mut Context::new(), input).unwrap();
+    assert_eq!(org.sections[0].scheduling.len(), 2);
+    assert_eq!(org.get_reminders().len(), 6);
+    let rendered = org.display().to_string();
+    assert_eq!(rendered, input);
+    assert_eq!(
+        parse(&mut Context::new(), &rendered).unwrap().sections[0].id,
+        "task"
+    );
+}
+
+#[test]
+fn body_range_examples_are_not_reminders() {
+    let input = "* Task\nExample:\nDEADLINE: <2099-01-01>--<2099-01-02>\n";
+    let org = parse(&mut Context::new(), input).unwrap();
+    assert!(org.sections[0].scheduling.is_empty());
+    assert!(org.get_reminders().is_empty());
+    assert_eq!(org.display().to_string(), input);
+}
+
+#[test]
+fn written_timestamps_validate_both_endpoints_and_modifiers() {
+    use org_parser::valid_edit_timestamp;
+    for value in [
+        "<2030-01-01 火 9:00-10:00 ++1w -2d>",
+        "<2030-01-01 .+1m/2m>--<2030-01-03>",
+    ] {
+        assert!(valid_edit_timestamp(value), "{value}");
+    }
+    for value in [
+        "<2030-01-01 25時 99分>",
+        "<2030-01-01 <火>",
+        "<2030-01-01>--<2030-02-30>",
+        "<2030-01-01 09:99>",
+        "<2030-01-01 +1w +2w>",
+    ] {
+        assert!(!valid_edit_timestamp(value), "{value}");
+    }
+}

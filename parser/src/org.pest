@@ -16,9 +16,30 @@ literal_inactive_time_quoted = ${
     (!("[" | "]" | newline) ~ ANY)+
 }
 
-scheduled  = { ^"SCHEDULED:" ~ sp* ~ (active_time_quoted) }
-deadline   = { ^"DEADLINE:" ~ sp* ~ (active_time_quoted) }
-scheduling = { sp* ~ (scheduled | deadline) ~ (sp+ ~ (scheduled | deadline))* }
+planning_stamp = _{ active_time_quoted ~ ("--" ~ active_time_quoted)? }
+scheduled  = { ^"SCHEDULED:" ~ sp* ~ planning_stamp }
+deadline   = { ^"DEADLINE:" ~ sp* ~ planning_stamp }
+closed     = { ^"CLOSED:" ~ sp* ~ inactive_time_quoted }
+planning_item = _{ scheduled | deadline | closed }
+scheduling = { sp* ~ planning_item ~ (sp+ ~ planning_item)* }
+planning_line = { SOI ~ scheduling ~ sp* ~ EOI }
+
+// Retain the original simple timestamp syntax outside a heading's planning line.
+simple_scheduled = { ^"SCHEDULED:" ~ sp* ~ active_time_quoted }
+simple_deadline = { ^"DEADLINE:" ~ sp* ~ active_time_quoted }
+simple_item = _{ simple_scheduled | simple_deadline }
+simple_scheduling = { sp* ~ simple_item ~ (sp+ ~ simple_item)* }
+
+// Validate new values on write. Reading remains tolerant of existing documents.
+stamp_date = @{ ASCII_DIGIT{4} ~ "-" ~ ASCII_DIGIT{2} ~ "-" ~ ASCII_DIGIT{2} }
+stamp_day = _{ !".+" ~ (!(WHITE_SPACE | "+" | "-" | "]" | "<" | ">" | ":" | ASCII_DIGIT) ~ ANY)+ }
+stamp_time = @{ ASCII_DIGIT{1,2} ~ ":" ~ ASCII_DIGIT{2} }
+stamp_period = _{ ASCII_DIGIT+ ~ ("h" | "d" | "w" | "m" | "y") }
+stamp_repeat = _{ ("++" | ".+" | "+") ~ stamp_period ~ ("/" ~ stamp_period)? }
+stamp_delay = _{ ("--" | "-") ~ stamp_period }
+stamp_modifiers = _{ stamp_repeat ~ (sp+ ~ stamp_delay)? | stamp_delay ~ (sp+ ~ stamp_repeat)? }
+edit_stamp = { "<" ~ stamp_date ~ (sp+ ~ stamp_day)? ~ (sp+ ~ stamp_time ~ ("-" ~ stamp_time)?)? ~ (sp+ ~ stamp_modifiers)? ~ ">" }
+edit_timestamp = { SOI ~ edit_stamp ~ ("--" ~ edit_stamp)? ~ EOI }
 
 drawer_sep     = _{ ":" }
 property_start = _{ drawer_sep ~ ^"PROPERTIES" ~ drawer_sep }
@@ -117,7 +138,7 @@ section_content = _{
 // NOTE: plain_list MUST come before section_content to prevent list items
 // from being consumed as plain text.
 section_meta = _{
-    scheduling ~ sp* ~ (newline | &EOI)
+    simple_scheduling ~ sp* ~ (newline | &EOI)
   | properties
   | drawer
   | src_block
@@ -126,7 +147,7 @@ section_meta = _{
   | table
 }
 section = {
-    headline ~ (newline | &EOI) ~ (section_meta | section_content | newline+)*
+    headline ~ (newline | &EOI) ~ (scheduling ~ sp* ~ (newline | &EOI))? ~ (section_meta | section_content | newline+)*
 }
 
 // Free text before the first headline is part of the document. An entire source
@@ -135,6 +156,6 @@ preamble_block = { src_block }
 preamble_text = { !headline ~ (!newline ~ ANY)+ }
 org = {
     SOI ~ (preamble_block | properties | drawer | keyword ~ (newline | &EOI) |
-           scheduling ~ sp* ~ (newline | &EOI) | preamble_text | newline)* ~
+           simple_scheduling ~ sp* ~ (newline | &EOI) | preamble_text | newline)* ~
     (section ~ newline*)* ~ EOI
 }

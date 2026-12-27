@@ -119,6 +119,8 @@ curl -X POST http://127.0.0.1:3000/api/edit/todo/tasks.org \
   -d '{"target":{"line_number":12,"expected_title":"Release"},"new_status":"DONE"}'
 ```
 
+HTTP and MCP body edits preserve the single planning line immediately below the heading and the attached `:PROPERTIES:` drawer. Insertion starts below them. Updating a headline replaces its own body and keeps child headings. To set a deadline, send `{"target":{"id":"task-17"},"scheduling_type":"DEADLINE","timestamp":"<2030-02-01 Fri>"}` to `POST /api/edit/schedule/tasks.org`. A second planning keyword shares the existing line so the ID stays attached. Subsequent lines are body text for editing purposes. For compatibility the reader still recognizes simple timestamps on separate lines. Keep both keywords on one line when editing. Agenda entries and reminders use the first date of a range. Duplicate occurrences of the requested keyword return `409 AMBIGUOUS_TARGET`. Malformed planning lines, invalid dates or times, and line breaks in a replacement title or TODO status return `400 INVALID_TARGET`.
+
 If a relative file path identifies different files under multiple `org_path` roots, HTTP returns `409 AMBIGUOUS_FILE`. Use a unique relative path, such as `projects%2Ftasks.org` in an HTTP URL, or give the files distinct names. A repeated ID or heading path returns `409 AMBIGUOUS_TARGET`. Use a unique ID or the current line and title to select the intended heading. A stale line or mismatched title returns `400 INVALID_TARGET`. MCP reports these selection errors as invalid parameters.
 
 ## Supported Org-mode Elements
@@ -255,8 +257,7 @@ cargo check
 This section contains project tasks.
 
 ** Important Task
-SCHEDULED: <2024-01-15 Mon 09:00>
-DEADLINE: <2024-01-20 Sat>
+SCHEDULED: <2024-01-15 Mon 09:00> DEADLINE: <2024-01-20 Sat>
 
 This is a critical task that needs attention.
 

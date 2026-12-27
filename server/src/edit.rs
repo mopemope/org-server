@@ -5,6 +5,7 @@ use std::path::Path;
 #[cfg(test)]
 use tokio::fs;
 mod document;
+mod metadata;
 mod outline;
 use document::Document;
 pub use outline::TargetError;
@@ -29,6 +30,9 @@ pub async fn do_update_todo_status(
     target: &TargetEntry,
     new_status: &str,
 ) -> Result<String> {
+    if new_status.contains(['\r', '\n']) {
+        return Err(TargetError::Invalid("new_status must be a single line".into()).into());
+    }
     let doc = Document::read(resolved).await?;
     let content = &doc.content;
     let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
@@ -103,42 +107,7 @@ pub async fn do_update_scheduling(
     let selected = target.select(&org, content.lines().count())?;
     let s_type = scheduling_type.trim().to_uppercase();
 
-    if s_type != "SCHEDULED" && s_type != "DEADLINE" {
-        return Err(anyhow::anyhow!(
-            "scheduling_type must be SCHEDULED or DEADLINE"
-        ));
-    }
-
-    let existing = selected
-        .section
-        .scheduling
-        .iter()
-        .find_map(|entry| match entry {
-            org_parser::Scheduling::Scheduled(pos, _, value) if s_type == "SCHEDULED" => {
-                Some((pos, value))
-            }
-            org_parser::Scheduling::Deadline(pos, _, value) if s_type == "DEADLINE" => {
-                Some((pos, value))
-            }
-            _ => None,
-        });
-    let (range, replacement) = if let Some((pos, old)) = existing {
-        let line = content
-            .lines()
-            .nth(pos.line - 1)
-            .ok_or_else(|| anyhow::anyhow!("Invalid timestamp line"))?;
-        // Pest columns count Unicode characters; string replacement uses byte offsets.
-        let (start, _) = line
-            .char_indices()
-            .nth(pos.col - 2)
-            .ok_or_else(|| anyhow::anyhow!("Invalid timestamp position"))?;
-        let mut changed = line.to_owned();
-        changed.replace_range(start..start + old.len() + 2, timestamp);
-        (pos.line - 1..pos.line, changed)
-    } else {
-        let next = selected.index + 1;
-        (next..next, format!("{s_type}: {timestamp}"))
-    };
+    let (range, replacement) = selected.planning_edit(content, &s_type, timestamp)?;
     doc.replace_lines(range, Some(&replacement)).await?;
 
     Ok(format!("Successfully updated {}", s_type))
@@ -194,16 +163,10 @@ pub async fn do_insert_content(
     let content = &doc.content;
     let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
     let selected = target.select(&org, content.lines().count())?;
-    let target_line_number = selected.section.pos.line;
-    doc.replace_lines(
-        target_line_number..target_line_number,
-        Some(content_to_insert),
-    )
-    .await?;
-    Ok(format!(
-        "Successfully inserted content after line {}",
-        target_line_number
-    ))
+    let start = selected.body_start(content);
+    doc.replace_lines(start..start, Some(content_to_insert))
+        .await?;
+    Ok(format!("Successfully inserted content after line {start}"))
 }
 
 pub async fn do_update_headline(
@@ -212,6 +175,9 @@ pub async fn do_update_headline(
     new_title: &str,
     new_body: &str,
 ) -> Result<String> {
+    if new_title.contains(['\r', '\n']) {
+        return Err(TargetError::Invalid("new_title must be a single line".into()).into());
+    }
     let doc = Document::read(resolved).await?;
     let content = &doc.content;
     let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
@@ -230,11 +196,8 @@ pub async fn do_update_headline(
         headline.push_str(&format!(" :{}:", section.tags.join(":")));
     }
 
-    if !new_body.is_empty() {
-        headline.push('\n');
-        headline.push_str(new_body);
-    }
-    doc.replace_lines(selected.index..selected.next, Some(&headline))
+    let body = selected.body_start(content)..selected.next;
+    doc.replace_heading_and_body(selected.index, &headline, body, new_body)
         .await?;
 
     Ok(format!(
@@ -594,3 +557,6 @@ mod reviewed_edits {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod metadata_tests;
