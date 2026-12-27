@@ -63,6 +63,28 @@ impl Document {
         range: Range<usize>,
         replacement: Option<&str>,
     ) -> Result<()> {
+        self.splice_lines(range, replacement);
+        self.save().await
+    }
+
+    pub async fn replace_heading_and_body(
+        mut self,
+        index: usize,
+        headline: &str,
+        body: Range<usize>,
+        text: &str,
+    ) -> Result<()> {
+        // Work backwards so the original heading offsets remain valid. Save only once.
+        let start = self.line_start(index);
+        let end = self.breaks.get(index).map_or(self.raw.len(), |b| b.0);
+        if !body.is_empty() || !text.is_empty() {
+            self.splice_lines(body, (!text.is_empty()).then_some(text));
+        }
+        self.raw.replace_range(start..end, headline);
+        self.save().await
+    }
+
+    fn splice_lines(&mut self, range: Range<usize>, replacement: Option<&str>) {
         let bytes = self.line_start(range.start)..self.line_start(range.end);
         let preferred_line = if range.is_empty() {
             range.start.saturating_sub(1)
@@ -110,7 +132,6 @@ impl Document {
             insert.push('\r');
         }
         self.raw.replace_range(bytes, &insert);
-        self.save().await
     }
 
     pub async fn append_line(mut self, text: &str) -> Result<()> {

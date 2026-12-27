@@ -589,55 +589,92 @@ fn parse_src_block(pair: Pair<'_, Rule>) -> CodeBlock {
     code_block
 }
 
-fn parse_scheduling_items(pair: Pair<'_, Rule>, title: String) -> Vec<Scheduling> {
-    let mut schedulings = Vec::new();
-    for pair in pair.into_inner() {
-        match pair.as_rule() {
-            Rule::scheduled => {
-                if let Some(pair) = pair.into_inner().next()
-                    && let Some(pair) = pair.into_inner().next()
-                {
-                    let (line, col) = pair.line_col();
-                    let pos = Pos::new(col, line);
-                    schedulings.push(Scheduling::Scheduled(
-                        pos,
-                        title.clone(),
-                        pair.as_str().to_string(),
-                    ));
-                }
+// Keep both endpoints of a range and the byte span of the enclosing brackets.
+fn stamp_span(item: Pair<'_, Rule>) -> Option<pest::Span<'_>> {
+    let end = item.as_span().end();
+    let first = item.into_inner().next()?.as_span();
+    pest::Span::new(first.get_input(), first.start(), end)
+}
+
+fn parse_scheduling_items(
+    pair: Pair<'_, Rule>,
+    title: &str,
+    rows: &mut Vec<Row>,
+) -> Vec<Scheduling> {
+    let mut items = Vec::new();
+    for item in pair.into_inner() {
+        let kind = item.as_rule();
+        if kind == Rule::closed {
+            // CLOSED is displayed but never triggers an active reminder.
+            let (line, col) = item.line_col();
+            rows.push(crate::inline::parse_row(item.as_str(), line, col));
+        } else if let Some(span) = stamp_span(item) {
+            let (line, col) = span.start_pos().line_col();
+            let stamp = span.as_str();
+            let value = &stamp[1..stamp.len() - 1];
+            if !value.is_empty() {
+                let build = if matches!(kind, Rule::scheduled | Rule::simple_scheduled) {
+                    Scheduling::Scheduled
+                } else {
+                    Scheduling::Deadline
+                };
+                items.push(build(
+                    Pos::new(col + 1, line),
+                    title.to_owned(),
+                    value.to_owned(),
+                ));
             }
-            Rule::deadline => {
-                if let Some(pair) = pair.into_inner().next()
-                    && let Some(pair) = pair.into_inner().next()
-                {
-                    let (line, col) = pair.line_col();
-                    let pos = Pos::new(col, line);
-                    schedulings.push(Scheduling::Deadline(
-                        pos,
-                        title.clone(),
-                        pair.as_str().to_string(),
-                    ));
-                }
-            }
-            _ => {}
         }
     }
-    schedulings
+    items
 }
 
 // Org attaches a property drawer directly to its heading, optionally after a planning line.
 fn is_heading_drawer(heading: usize, drawer: usize, section: &str) -> bool {
     drawer == heading + 1
-        || (drawer == heading + 2
-            && section
-                .lines()
-                .nth(1)
-                .and_then(|line| line.trim_start_matches([' ', '\t']).split_once(':'))
-                .is_some_and(|(key, _)| {
-                    ["SCHEDULED", "DEADLINE", "CLOSED"]
-                        .iter()
-                        .any(|name| key.eq_ignore_ascii_case(name))
-                }))
+        || (drawer == heading + 2 && section.lines().nth(1).is_some_and(has_planning_prefix))
+}
+
+/// Recognize the same planning prefixes used for heading drawer attachment.
+pub fn has_planning_prefix(line: &str) -> bool {
+    line.trim_start_matches([' ', '\t'])
+        .split_once(':')
+        .is_some_and(|(key, _)| {
+            ["SCHEDULED", "DEADLINE", "CLOSED"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Validate both ends of an active timestamp or range before writing it.
+pub fn valid_edit_timestamp(value: &str) -> bool {
+    let Ok(pairs) = OrgParser::parse(Rule::edit_timestamp, value) else {
+        return false;
+    };
+    pairs.flatten().all(|pair| match pair.as_rule() {
+        Rule::stamp_date => jiff::civil::Date::strptime("%F", pair.as_str()).is_ok(),
+        Rule::stamp_time => jiff::civil::Time::strptime("%H:%M", pair.as_str()).is_ok(),
+        _ => true,
+    })
+}
+
+/// Byte ranges of editable active timestamps in a complete planning line.
+/// CLOSED belongs to the line but is never an editable active timestamp.
+pub fn planning_fields(line: &str) -> Option<Vec<(&str, std::ops::Range<usize>)>> {
+    let planning = OrgParser::parse(Rule::planning_line, line)
+        .ok()?
+        .next()?
+        .into_inner()
+        .next()?;
+    let mut fields = Vec::new();
+    for item in planning.into_inner() {
+        if item.as_rule() != Rule::closed {
+            let (key, _) = item.as_str().split_once(':')?;
+            let span = stamp_span(item)?;
+            fields.push((key, span.start()..span.end()));
+        }
+    }
+    Some(fields)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -700,8 +737,9 @@ fn parse_section(ctx: &mut Context, pair: Pair<'_, Rule>) -> Section {
                 let kw = parse_keyword(ctx, pair);
                 section.keywords.push(kw);
             }
-            Rule::scheduling => {
-                let schedulings = parse_scheduling_items(pair, section.title.clone());
+            Rule::scheduling | Rule::simple_scheduling => {
+                let schedulings =
+                    parse_scheduling_items(pair, &section.title, &mut section.contents);
                 section.scheduling.extend(schedulings);
             }
             Rule::section_text_block => {
@@ -830,10 +868,11 @@ pub fn parse(ctx: &mut Context, content: &str) -> Result<Org> {
                     }
                     org.keywords.push(kw);
                 }
-                Rule::scheduling => {
+                Rule::scheduling | Rule::simple_scheduling => {
                     // For root-level scheduling, use the org's title if available, otherwise an empty string
                     let title_or_description = org.title.clone().unwrap_or_default();
-                    let schedulings = parse_scheduling_items(pair, title_or_description);
+                    let schedulings =
+                        parse_scheduling_items(pair, &title_or_description, &mut org.contents);
                     org.scheduling.extend(schedulings);
                 }
                 Rule::section => {

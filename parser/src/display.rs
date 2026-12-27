@@ -2,6 +2,9 @@ use crate::parser;
 
 pub trait Display: std::fmt::Display {
     fn line(&self) -> usize;
+    fn column(&self) -> usize {
+        0
+    }
 }
 
 pub struct PropertyDisplay<'a> {
@@ -103,6 +106,9 @@ impl std::fmt::Display for RowDisplay<'_> {
 }
 
 impl Display for RowDisplay<'_> {
+    fn column(&self) -> usize {
+        self.inner.pos.col
+    }
     fn line(&self) -> usize {
         self.inner.pos.line
     }
@@ -151,6 +157,11 @@ impl std::fmt::Display for SchedulingDisplay<'_> {
 }
 
 impl Display for SchedulingDisplay<'_> {
+    fn column(&self) -> usize {
+        let (parser::Scheduling::Scheduled(pos, _, _) | parser::Scheduling::Deadline(pos, _, _)) =
+            self.inner;
+        pos.col
+    }
     fn line(&self) -> usize {
         let pos = match self.inner {
             parser::Scheduling::Scheduled(pos, _, _) | parser::Scheduling::Deadline(pos, _, _) => {
@@ -257,13 +268,23 @@ fn write_contents(
     mut contents: Vec<Box<dyn Display + '_>>,
     mut line: usize,
 ) -> std::fmt::Result {
-    contents.sort_by_key(|c| c.line());
-    for element in contents {
+    contents.sort_by_key(|c| (c.line(), c.column()));
+    let mut elements = contents.into_iter().peekable();
+    while let Some(element) = elements.next() {
         while line < element.line() {
             writeln!(f)?;
             line += 1;
         }
-        let text = element.to_string();
+        let mut text = element.to_string();
+        // Planning fields share one physical line. Splitting them detaches the ID drawer.
+        if element.line() != 0 && element.column() != 0 {
+            while let Some(field) =
+                elements.next_if(|next| next.line() == element.line() && next.column() != 0)
+            {
+                text.push(' ');
+                text.push_str(&field.to_string());
+            }
+        }
         for part in text.strip_suffix('\n').unwrap_or(&text).split('\n') {
             writeln!(f, "{part}")?;
             line = line.saturating_add(1);

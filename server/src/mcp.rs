@@ -487,7 +487,7 @@ impl OrgMcpServer {
 
     #[tool(
         name = "insert_content",
-        description = "Insert generic string content after a specific line in an Org file."
+        description = "Insert content at the start of a headline body, after planning and properties."
     )]
     async fn insert_content(
         &self,
@@ -511,7 +511,7 @@ impl OrgMcpServer {
 
     #[tool(
         name = "update_headline",
-        description = "Change the title and body content of a specific headline."
+        description = "Replace a headline title and body, preserving planning, properties and children."
     )]
     async fn update_headline(
         &self,

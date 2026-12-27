@@ -54,7 +54,10 @@ impl Reminder {
 
 /// スケジューリング文字列をDateTimeにパースする
 pub fn parse_scheduling_datetime(datetime_str: &str) -> Option<DateTime> {
+    // Reminders and agenda entries use the start of a multi-day range.
     let mut parts = datetime_str
+        .split(">--<")
+        .next()?
         .trim_matches(['<', '>', '[', ']'])
         .split_whitespace();
     let date = parts.next()?;
