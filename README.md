@@ -96,6 +96,10 @@ Available MCP tools:
 - **`update_scheduling`**: Add or update SCHEDULED/DEADLINE timestamps
 - **`append_task`**: Append a new top-level task to an Org file
 
+Search results count LF, CRLF and CR as line endings, starting at line 1. A file under overlapping `org_path` directories is searched once. Files with invalid UTF-8 are skipped, even if the first matching line precedes the encoding error.
+
+When the watcher can no longer read or parse a file, it clears that file’s cached tasks and pending reminders. A successful refresh after a write or rescan restores them.
+
 ### HTTP API
 
 The server provides RESTful HTTP APIs for direct interaction.

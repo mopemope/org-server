@@ -18,8 +18,9 @@ use rmcp::{
 };
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
-use walkdir::WalkDir;
+use tracing::info;
+
+mod search;
 
 use crate::{
     config::Config,
@@ -57,80 +58,6 @@ impl OrgMcpServer {
             }
         }
         path.display().to_string()
-    }
-
-    async fn collect_search_matches(
-        &self,
-        query: &str,
-        case_sensitive: bool,
-        limit: usize,
-    ) -> AnyResult<Vec<SearchMatch>> {
-        const MAX_MATCHES: usize = 100;
-        let limit = limit.clamp(1, MAX_MATCHES);
-        let needle = if case_sensitive {
-            query.to_string()
-        } else {
-            query.to_lowercase()
-        };
-
-        let mut matches = Vec::new();
-        'path_loop: for base in self.org_paths.iter() {
-            for entry in WalkDir::new(base).into_iter().filter_map(Result::ok) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if entry.path().extension().and_then(|ext| ext.to_str()) != Some("org") {
-                    continue;
-                }
-
-                let path = entry.into_path();
-                let Ok(file) = tokio::fs::File::open(&path).await else {
-                    warn!(file = %path.display(), "Failed to open org file while searching");
-                    continue;
-                };
-
-                // Use BufReader to prevent OOM on very large org files
-                let mut reader = tokio::io::BufReader::new(file);
-                let relative = self.resolve_relative_path(&path);
-
-                let mut line_buf = String::new();
-                let mut idx = 1;
-
-                use tokio::io::AsyncBufReadExt;
-                while let Ok(bytes) = reader.read_line(&mut line_buf).await {
-                    if bytes == 0 {
-                        break; // EOF
-                    }
-
-                    let haystack = if case_sensitive {
-                        line_buf.to_string()
-                    } else {
-                        line_buf.to_lowercase()
-                    };
-
-                    if haystack.contains(&needle) {
-                        matches.push(SearchMatch {
-                            file: relative.clone(),
-                            line: idx,
-                            snippet: line_buf.trim().to_string(),
-                        });
-                        if matches.len() >= limit {
-                            break 'path_loop;
-                        }
-                    }
-
-                    line_buf.clear(); // Reuse the string allocation
-                    idx += 1;
-                }
-
-                if matches.len() >= limit {
-                    break 'path_loop;
-                }
-            }
-        }
-
-        debug!(%query, results = matches.len(), "search completed");
-        Ok(matches)
     }
 
     /// Walk all managed org files by reading from the in-memory cache.
@@ -792,6 +719,8 @@ mod tests {
             mcp_allowed_origins: vec![],
         }
     }
+
+    mod search_tests;
 
     #[tokio::test]
     async fn search_returns_matches() -> AnyResult<()> {

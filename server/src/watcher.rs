@@ -42,10 +42,14 @@ impl OrgWatcher {
         match tokio::fs::canonicalize(path).await {
             Ok(target) if target == path && target.is_file() => {}
             Ok(_) => return self.forget(path).await,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.forget(path).await,
             Err(e) => {
-                warn!(?path, %e, "Cannot inspect Org file");
-                return;
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) {
+                    warn!(?path, %e, "Cannot inspect Org file");
+                }
+                return self.forget(path).await;
             }
         }
         match parse_org_file(path).await {
@@ -56,7 +60,10 @@ impl OrgWatcher {
                     .insert(path.to_owned(), org.clone());
                 let _ = self.reminders.send(org).await;
             }
-            Err(e) => warn!(?path, %e, "Cannot refresh Org file"),
+            Err(e) => {
+                warn!(?path, %e, "Cannot refresh Org file");
+                self.forget(path).await;
+            }
         }
     }
 
@@ -209,6 +216,61 @@ mod native_tests {
                 .is_err()
         );
         assert_eq!(cache.read().await[&path].sections[0].title, "Second");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_text_clears_cached_tasks_and_reminders_until_recovery() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("notes.org");
+        let (tx, mut rx) = mpsc::channel(4);
+        let watcher = OrgWatcher {
+            cache: OrgCache::default(),
+            reminders: tx,
+        };
+        std::fs::write(&path, "* TODO Old\nDEADLINE: <2099-01-01>\n")?;
+        watcher.changed(&path).await;
+        let old = rx.try_recv()?;
+        assert!(!old.get_reminders().is_empty());
+        std::fs::write(&path, b"invalid: \xff")?;
+        watcher.changed(&path).await;
+        assert!(watcher.cache.read().await.is_empty());
+        let clear = rx.try_recv()?;
+        assert_eq!(clear.filename, old.filename);
+        assert!(clear.get_reminders().is_empty());
+        std::fs::write(&path, "* TODO New\n")?;
+        watcher.changed(&path).await;
+        assert_eq!(rx.try_recv()?.sections[0].title, "New");
+        assert_eq!(watcher.cache.read().await[&path].sections[0].title, "New");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacing_a_directory_with_a_file_removes_cached_descendants() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().canonicalize()?.join("project");
+        std::fs::create_dir(&folder)?;
+        let path = folder.join("notes.org");
+        std::fs::write(&path, "* TODO Old\n")?;
+        let (tx, mut rx) = mpsc::channel(4);
+        let watcher = OrgWatcher {
+            cache: OrgCache::default(),
+            reminders: tx,
+        };
+        watcher.changed(&folder).await;
+        let old = rx.try_recv()?;
+        std::fs::rename(&folder, dir.path().join("moved"))?;
+        std::fs::write(&folder, "ordinary file")?;
+        watcher.changed(&folder).await;
+        assert!(watcher.cache.read().await.is_empty());
+        let clear = rx.try_recv()?;
+        assert_eq!(clear.filename, old.filename);
+        assert!(clear.sections.is_empty());
         Ok(())
     }
 }
