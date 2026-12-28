@@ -137,6 +137,7 @@ fn convert_drawers(drawers: &[Drawer], config: &JsonConversionConfig) -> Vec<Saf
             } else {
                 None
             },
+            indent: drawer.indent.clone(),
             name: drawer.name.clone(),
             children: convert_rows(&drawer.children, config),
         })
@@ -373,6 +374,8 @@ fn convert_tables(tables: &[Table], config: &JsonConversionConfig) -> Vec<SafeTa
 struct SafeDrawer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pos: Option<Pos>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    indent: String,
     name: String,
     children: Vec<SafeRow>,
 }
@@ -656,6 +659,7 @@ fn convert_safe_org_to_org(safe_org: SafeOrg) -> Org {
 fn convert_safe_drawer_to_drawer(safe_drawer: SafeDrawer) -> Drawer {
     Drawer {
         pos: safe_drawer.pos.unwrap_or_default(),
+        indent: safe_drawer.indent,
         name: safe_drawer.name,
         children: safe_drawer
             .children
