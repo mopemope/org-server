@@ -124,12 +124,13 @@ impl std::fmt::Display for DrawerDisplay<'_> {
             self.inner.children.iter().map(|p| p.display()).collect();
         contents.sort_by_key(Display::line);
 
-        writeln!(f, ":{}:", self.inner.name.to_uppercase())?;
+        let indent = &self.inner.indent;
+        writeln!(f, "{indent}:{}:", self.inner.name.to_uppercase())?;
         for c in contents {
             writeln!(f, "{c}")?;
         }
 
-        write!(f, ":END:")?;
+        write!(f, "{indent}:END:")?;
 
         Ok(())
     }

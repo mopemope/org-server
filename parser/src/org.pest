@@ -52,17 +52,22 @@ property_value =  {
 property       =  { !(property_end ~ sp* ~ &(newline | EOI)) ~ property_k ~ sp* ~ property_value? ~ sp* }
 properties     =  { sp* ~ property_start ~ sp* ~ newline+ ~ (sp* ~ property ~ newline)* ~ sp* ~ property_end ~ sp* ~ &(newline | EOI) ~ newline* }
 
-drawer_name     =  { ASCII_ALPHANUMERIC+ }
+drawer_name     =  { (ALPHABETIC | NUMBER | "-" | "_")+ }
 drawer_start    = _{ drawer_sep ~ drawer_name ~ drawer_sep }
 drawer_end      = _{ drawer_sep ~ ^"END" ~ drawer_sep }
 drawer_content  =  {
-    (!(^":end:" | NEWLINE) ~ ANY)+
+    (!newline ~ ANY)+
 }
 drawer_contents = ${
     (sp* ~ active_time_quoted ~ sp* | sp* ~ inactive_time_quoted ~ sp* | drawer_content)+
 }
-drawer          =  {
-    (drawer_start ~ sp* ~ newline+) ~ (drawer_contents ~ newline+)* ~ (drawer_end ~ sp* ~ &(newline | EOI) ~ newline*)
+// A drawer cannot cross a heading or another drawer. A complete source
+// block owns all its lines, including literal headings and :END: markers.
+drawer_marker = _{ sp* ~ drawer_start ~ sp* ~ &(newline | EOI) }
+drawer = {
+    sp* ~ !drawer_end ~ drawer_start ~ sp* ~ newline ~
+    (src_block | !(headline_symbol ~ sp | drawer_marker) ~ drawer_contents? ~ newline)* ~
+    sp* ~ drawer_end ~ sp* ~ &(newline | EOI)
 }
 
 keyword_start = _{ "#+" }
@@ -79,10 +84,14 @@ src_block_begin_tag = _{ keyword_start ~ ^"BEGIN_SRC" }
 src_block_end_tag   = _{ keyword_start ~ ^"END_SRC" }
 src_block_lang      =  { (!newline ~ ANY)* }
 src_block_end_line = _{ sp* ~ src_block_end_tag ~ sp* ~ &(newline | EOI) }
-src_block_body = { (!(newline ~ src_block_end_line) ~ ANY)* }
+// A new unescaped opener belongs to a separate block. Never use its
+// terminator to close an incomplete block in an earlier section.
+src_block_start_line = _{ sp* ~ src_block_begin_tag ~ &(sp | newline) }
+src_block_boundary = _{ src_block_end_line | src_block_start_line }
+src_block_body = { (!(newline ~ src_block_boundary) ~ ANY)* }
 src_block = {
-    sp* ~ src_block_begin_tag ~ &(sp | newline) ~ sp* ~ src_block_lang ~ newline ~
-    (!src_block_end_line ~ src_block_body ~ newline)? ~ src_block_end_line ~ newline*
+    src_block_start_line ~ sp* ~ src_block_lang ~ newline ~
+    (!src_block_boundary ~ src_block_body ~ newline)? ~ src_block_end_line ~ newline*
 }
 
 // Plain list items
@@ -103,14 +112,14 @@ list_item = {
     (list_description_term ~ list_description_sep ~ list_description_body | list_item_text)?
 }
 
-plain_list = { (list_item ~ newline)+ }
+plain_list = { (list_item ~ (newline | &EOI))+ }
 
 // Table
 table_sep   = _{ "|" }
 table_cell  =  { (!("|" | newline) ~ ANY)* }
 table_row   =  { sp* ~ table_sep ~ table_cell ~ (table_sep ~ table_cell)* ~ table_sep? ~ sp* }
-table_hrule =  { sp* ~ table_sep ~ ("-" | "+") ~ ("-" | "+" | "|" | sp)* }
-table       =  { ((table_hrule | table_row) ~ newline)+ }
+table_hrule =  { sp* ~ table_sep ~ "-" ~ ("-" | "+" | "|" | sp)* ~ &(newline | EOI) }
+table       =  { ((table_hrule | table_row) ~ (newline | &EOI))+ }
 
 tags      =  { ":" ~ tag_inner+ ~ ":" }
 tag_inner = _{ tag ~ (":" ~ tag)* }

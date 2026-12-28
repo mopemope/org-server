@@ -144,6 +144,9 @@ impl Property {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Drawer {
     pub pos: Pos,
+    /// Leading spaces and tabs of the opening marker, independent of source positions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub indent: String,
     pub name: String,
     pub children: Vec<Row>,
 }
@@ -430,30 +433,28 @@ fn parse_properties(_ctx: &mut Context, pair: Pair<'_, Rule>) -> Properties {
 fn parse_drawer(_ctx: &mut Context, pair: Pair<'_, Rule>) -> Drawer {
     let mut drawer: Drawer = Drawer::default();
     let (line, col) = pair.line_col();
-    drawer.pos = Pos::new(col, line);
+    let indent = pair
+        .as_str()
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    drawer.pos = Pos::new(col + indent, line);
+    drawer.indent = pair.as_str()[..indent].to_owned();
 
-    for pair in pair.into_inner() {
-        match pair.as_rule() {
-            Rule::drawer_name => {
-                drawer.name = pair.as_str().to_string();
-            }
-            Rule::drawer_contents => {
-                for pair in pair.into_inner() {
-                    if pair.as_rule() == Rule::drawer_content {
-                        let mut row: Row = Row::default();
-                        let (line, col) = pair.line_col();
-                        row.pos = Pos::new(col, line);
-                        // TODO text only ?
-                        row.contents.push(Content::Text(
-                            Pos::new(col, line),
-                            pair.as_str().to_string(),
-                        ));
-                        drawer.children.push(row);
-                    }
-                }
-            }
-            _ => {}
-        }
+    // Keep one complete row per physical line. Tokenizing just the text
+    // fragments drops leading timestamps, whitespace and blank lines.
+    let mut lines = pair.as_str().lines();
+    lines.next(); // opening marker
+    lines.next_back(); // closing marker
+    for (index, text) in lines.enumerate() {
+        let pos = Pos::new(1, line + index + 1);
+        drawer.children.push(Row {
+            pos: pos.clone(),
+            contents: vec![Content::Text(pos, text.to_owned())],
+        });
+    }
+    if let Some(name) = pair.into_inner().find(|p| p.as_rule() == Rule::drawer_name) {
+        drawer.name = name.as_str().to_owned();
     }
     drawer
 }

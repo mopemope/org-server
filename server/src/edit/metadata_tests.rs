@@ -191,3 +191,43 @@ async fn planning_word_in_prose_is_body_text() -> Result<()> {
     assert_eq!(fs::read_to_string(&file).await?, "* New\nbody\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn unclosed_drawer_does_not_expand_edit_into_next_heading() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("notes.org");
+    let second = "* Second\r\n:PROPERTIES:\r\n:ID: task\r\n:END:\r\n本文";
+    let first = TargetEntry::Line {
+        line_number: 1,
+        expected_title: Some("First".into()),
+    };
+    let original = format!("* First\r\n:LOGBOOK:\r\n{second}");
+    fs::write(&file, &original).await?;
+    do_delete_headline(&file, &first).await?;
+    assert_eq!(fs::read_to_string(&file).await?, second);
+    fs::write(&file, &original).await?;
+    do_update_headline(&file, &first, "New", "body").await?;
+    assert_eq!(
+        fs::read_to_string(&file).await?,
+        format!("* New\r\nbody\r\n{second}")
+    );
+    do_update_todo_status(&file, &task(), "DONE").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_source_cannot_borrow_the_next_tasks_end_marker() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("notes.org");
+    let second = "* Second\n#+BEGIN_SRC sh\necho ok\n#+END_SRC\n";
+    let first = TargetEntry::Line {
+        line_number: 1,
+        expected_title: Some("First".into()),
+    };
+    for prefix in [":LOGBOOK:\n#+BEGIN_SRC text\n:END:\n", "#+BEGIN_SRC text\n"] {
+        fs::write(&file, format!("* First\n{prefix}{second}")).await?;
+        do_delete_headline(&file, &first).await?;
+        assert_eq!(fs::read_to_string(&file).await?, second);
+    }
+    Ok(())
+}

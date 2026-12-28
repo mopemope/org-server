@@ -125,6 +125,8 @@ curl -X POST http://127.0.0.1:3000/api/edit/todo/tasks.org \
 
 HTTP and MCP body edits preserve the single planning line immediately below the heading and the attached `:PROPERTIES:` drawer. Insertion starts below them. Updating a headline replaces its own body and keeps child headings. To set a deadline, send `{"target":{"id":"task-17"},"scheduling_type":"DEADLINE","timestamp":"<2030-02-01 Fri>"}` to `POST /api/edit/schedule/tasks.org`. A second planning keyword shares the existing line so the ID stays attached. Subsequent lines are body text for editing purposes. For compatibility the reader still recognizes simple timestamps on separate lines. Keep both keywords on one line when editing. Agenda entries and reminders use the first date of a range. Duplicate occurrences of the requested keyword return `409 AMBIGUOUS_TARGET`. Malformed planning lines, invalid dates or times, and line breaks in a replacement title or TODO status return `400 INVALID_TARGET`.
 
+Headline fields must fit on one line and parse back into the requested title, status, priority and tags. Pass status and tags separately when appending a task, for example `{"title":"Release","status":"TODO","tags":["work","team"]}`. Supported status keywords are `TODO`, `DOING`, `DONE`, `NEXT`, `WAITING`, `CANCELLED`, `CANCELED`, `HOLD` and `SOMEDAY` (case-insensitive). Use an empty status to clear it. Edits that would silently change another field return HTTP `400 INVALID_TARGET` or MCP invalid parameters without writing the file.
+
 If a relative file path identifies different files under multiple `org_path` roots, HTTP returns `409 AMBIGUOUS_FILE`. Use a unique relative path, such as `projects%2Ftasks.org` in an HTTP URL, or give the files distinct names. A repeated ID or heading path returns `409 AMBIGUOUS_TARGET`. Use a unique ID or the current line and title to select the intended heading. A stale line or mismatched title returns `400 INVALID_TARGET`. MCP reports these selection errors as invalid parameters.
 
 ## Supported Org-mode Elements
@@ -141,7 +143,9 @@ The parser supports a comprehensive set of Org-mode syntax:
 - **Hyperlinks**: Body and preamble text support `[[target]]` and `[[target][description]]`. JSON stores the target and optional description without the surrounding delimiters.
 - **Lists**: Bullet points and checkboxes
 - **Properties**: `:PROPERTIES:` blocks with key-value pairs
-- **Drawers**: `:LOGBOOK:`, custom drawers
+- **Drawers**: `:LOGBOOK:` and custom drawers retain timestamps, blank lines and text within each row. For indented drawers, the optional JSON field `indent` contains the opening marker’s spaces and tabs. Both markers use this indentation when rendered. A standalone `:END:` closes the drawer. An unclosed drawer stops at the next heading or drawer marker, so editing the preceding heading keeps the following entry intact.
+- **Tables and lists**: The final row or list item is parsed even when the file has no trailing newline. Only separator lines made of dashes, plus signs, pipes and spacing starting with `|-` are represented as table rules. Other rows retain their cell text.
+- **Source blocks**: A second unescaped `#+BEGIN_SRC` before `#+END_SRC` starts a separate block. Prefix literal block delimiters in examples with a comma.
 
 ### Scheduling
 - **SCHEDULED**: `SCHEDULED: <2024-01-15 Mon 09:00>`

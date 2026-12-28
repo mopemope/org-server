@@ -5,6 +5,7 @@ use std::path::Path;
 #[cfg(test)]
 use tokio::fs;
 mod document;
+mod headline;
 mod metadata;
 mod outline;
 use document::Document;
@@ -30,9 +31,7 @@ pub async fn do_update_todo_status(
     target: &TargetEntry,
     new_status: &str,
 ) -> Result<String> {
-    if new_status.contains(['\r', '\n']) {
-        return Err(TargetError::Invalid("new_status must be a single line".into()).into());
-    }
+    headline::single_line(new_status)?;
     let doc = Document::read(resolved).await?;
     let content = &doc.content;
     let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
@@ -58,6 +57,13 @@ pub async fn do_update_todo_status(
         .join(" ");
     let new_line = format!("{} {headline}", section.headline_symbol);
 
+    headline::validate(
+        &new_line,
+        Some(new_status_clean),
+        section.priority.as_deref(),
+        &section.title,
+        &section.tags,
+    )?;
     doc.replace_lines(target_idx..target_idx + 1, Some(&new_line))
         .await?;
 
@@ -73,6 +79,10 @@ pub async fn do_append_task(
     status: Option<&str>,
     tags: Option<&[String]>,
 ) -> Result<String> {
+    headline::single_line(title)?;
+    if let Some(status) = status {
+        headline::single_line(status)?;
+    }
     let mut new_line = "* ".to_string();
     if let Some(st) = status
         && !st.trim().is_empty()
@@ -87,6 +97,13 @@ pub async fn do_append_task(
         new_line.push_str(&format!(" :{}:", tgs.join(":")));
     }
 
+    headline::validate(
+        &new_line,
+        status.map(str::trim),
+        None,
+        title,
+        tags.unwrap_or_default(),
+    )?;
     Document::read(resolved)
         .await?
         .append_line(&new_line)
@@ -175,9 +192,7 @@ pub async fn do_update_headline(
     new_title: &str,
     new_body: &str,
 ) -> Result<String> {
-    if new_title.contains(['\r', '\n']) {
-        return Err(TargetError::Invalid("new_title must be a single line".into()).into());
-    }
+    headline::single_line(new_title)?;
     let doc = Document::read(resolved).await?;
     let content = &doc.content;
     let org = org_parser::parse(&mut org_parser::Context::new(), content)?;
@@ -196,6 +211,13 @@ pub async fn do_update_headline(
         headline.push_str(&format!(" :{}:", section.tags.join(":")));
     }
 
+    headline::validate(
+        &headline,
+        section.todo_status.as_deref(),
+        section.priority.as_deref(),
+        new_title,
+        &section.tags,
+    )?;
     let body = selected.body_start(content)..selected.next;
     doc.replace_heading_and_body(selected.index, &headline, body, new_body)
         .await?;
@@ -560,3 +582,6 @@ mod reviewed_edits {
 
 #[cfg(test)]
 mod metadata_tests;
+
+#[cfg(test)]
+mod headline_tests;

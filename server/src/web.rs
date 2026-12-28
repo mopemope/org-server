@@ -729,6 +729,44 @@ This is a subsection.
     }
 
     #[tokio::test]
+    async fn invalid_headline_fields_leave_file_unchanged() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("tasks.org");
+        fs::write(&path, "* Task\n").await?;
+        let app = create_test_app(create_test_config(vec![dir.path().display().to_string()])).await;
+        for (route, payload) in [
+            ("append", serde_json::json!({"title":"One\n* Two"})),
+            (
+                "todo",
+                serde_json::json!({"target":{"line_number":1},"new_status":"BLOCKED"}),
+            ),
+            (
+                "headline/update",
+                serde_json::json!({"target":{"line_number":1},"new_title":"DONE Review","new_body":""}),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/edit/{route}/tasks.org"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(payload.to_string()))?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body)?["error"],
+                "INVALID_TARGET"
+            );
+            assert_eq!(fs::read_to_string(&path).await?, "* Task\n");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_append_task_endpoint() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let temp_path = temp_dir.path().to_string_lossy().to_string();
